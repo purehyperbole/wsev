@@ -21,10 +21,20 @@ const (
 
 // holds a reader, frame and message buffer
 type rbuf struct {
-	h header
-	b *circbuf
-	f *bytes.Buffer
-	m *bytes.Buffer
+	h       header
+	b       *circbuf
+	f       *bytes.Buffer
+	m       *bytes.Buffer
+	initCap int
+	maxCap  int
+}
+
+func (r *rbuf) resetMessage() {
+	if r.maxCap > 0 && r.m.Cap() > r.maxCap {
+		r.m = bytes.NewBuffer(make([]byte, 0, r.initCap))
+	} else {
+		r.m.Reset()
+	}
 }
 
 // holds a write buffer and codec
@@ -49,6 +59,7 @@ type Conn struct {
 	writeDeadline  time.Duration      // write deadline
 	mutex          sync.Mutex         // write buffer lock
 	heapindex      atomic.Int32       // index of this connection in timer heap
+	hasreadbuf     atomic.Bool        // tracks whether a pooled read buffer is held
 	iscontinuation int32              // marks a continuation frame
 	isclosed       int32              // marks a connection as closed
 	isupgraded     int32              // marks the connection been upgraded
@@ -437,6 +448,7 @@ func (c *Conn) writeControlLocked(op opCode, payload []byte) error {
 func (c *Conn) acquireReadBuffer() *rbuf {
 	if c.readbuf == nil {
 		c.readbuf = c.readbufpool.Get().(*rbuf)
+		c.hasreadbuf.Store(true)
 	}
 
 	return c.readbuf
@@ -450,9 +462,10 @@ func (c *Conn) releaseReadBuffer() {
 	c.readbuf.h.reset()
 	c.readbuf.b.reset()
 	c.readbuf.f.Reset()
-	c.readbuf.m.Reset()
+	c.readbuf.resetMessage()
 	c.readbufpool.Put(c.readbuf)
 	c.readbuf = nil
+	c.hasreadbuf.Store(false)
 }
 
 func (c *Conn) tryReleaseReadBuffer() {

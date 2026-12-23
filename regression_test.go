@@ -842,3 +842,96 @@ func TestPollHupDoesNotDropFinalMessage(t *testing.T) {
 	RequireNil(t, err)
 	RequireEqual(t, payload, *got)
 }
+
+func TestReadBufferReleasedOnClientCloseAndExternalClose(t *testing.T) {
+	opench := make(chan *Conn, 2)
+	closech := make(chan *Conn, 2)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- conn
+			},
+		},
+		WithListeners(1),
+		WithEpollWaitDuration(5*time.Millisecond),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	// 1. Client sends a Close frame with a valid 2-byte status code (1000).
+	c1, _ := testconn(t, address)
+	defer c1.Close()
+	sc1, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	_, err = c1.Write(maskedFrame(opClose, true, []byte{0x03, 0xe8}))
+	RequireNil(t, err)
+
+	_, err = timeoutValue(closech, time.Second)
+	RequireNil(t, err)
+
+	time.Sleep(30 * time.Millisecond)
+	RequireFalse(t, (*sc1).hasreadbuf.Load())
+
+	// 2. Client sends a partial frame so readbuf stays held, then server calls Close() externally.
+	c2, _ := testconn(t, address)
+	defer c2.Close()
+	sc2, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	partial := maskedFrame(opBinary, true, bytes.Repeat([]byte{'A'}, 100))
+	_, err = c2.Write(partial[:20])
+	RequireNil(t, err)
+
+	time.Sleep(30 * time.Millisecond)
+	RequireTrue(t, (*sc2).hasreadbuf.Load())
+
+	RequireNil(t, (*sc2).Close())
+
+	deadline := time.Now().Add(time.Second)
+	for (*sc2).hasreadbuf.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	RequireFalse(t, (*sc2).hasreadbuf.Load())
+}
+
+func TestOversizedMessageBufferCapacityNotRetained(t *testing.T) {
+	msgch := make(chan int, 1)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				msgch <- len(msg)
+			},
+		},
+		WithListeners(1),
+		WithReadBufferSize(4096),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, _ := testconn(t, address)
+	defer conn.Close()
+
+	big := bytes.Repeat([]byte{'X'}, 256*1024)
+	_, err := conn.Write(maskedFrame(opBinary, true, big))
+	RequireNil(t, err)
+
+	n, err := timeoutValue(msgch, 2*time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, len(big), *n)
+
+	rb := s.rbuffers.Get().(*rbuf)
+	defer s.rbuffers.Put(rb)
+	RequireTrue(t, rb.m.Cap() <= rb.maxCap)
+}

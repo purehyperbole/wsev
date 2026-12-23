@@ -158,6 +158,11 @@ func New(handler *Handler, opts ...option) *Server {
 		opts[i](s)
 	}
 
+	maxPooledCap := s.readBufferSize * 4
+	if maxPooledCap < 64*1024 {
+		maxPooledCap = 64 * 1024
+	}
+
 	s.rbuffers = sync.Pool{
 		New: func() any {
 			cbuf, err := newCircbuf(s.readBufferSize)
@@ -166,9 +171,11 @@ func New(handler *Handler, opts ...option) *Server {
 			}
 
 			return &rbuf{
-				b: cbuf,
-				f: bytes.NewBuffer(make([]byte, 0, 64)),
-				m: bytes.NewBuffer(make([]byte, 0, s.readBufferSize)),
+				b:       cbuf,
+				f:       bytes.NewBuffer(make([]byte, 0, 64)),
+				m:       bytes.NewBuffer(make([]byte, 0, s.readBufferSize)),
+				initCap: s.readBufferSize,
+				maxCap:  maxPooledCap,
 			}
 		},
 	}

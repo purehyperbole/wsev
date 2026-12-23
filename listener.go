@@ -92,6 +92,8 @@ type listener struct {
 	writebufpool  *sync.Pool
 	timerheap     heap
 	timermu       sync.Mutex
+	retiredMu     sync.Mutex
+	retired       []*Conn
 	conns         sync.Map
 	socket        net.Listener
 	readDeadline  time.Duration
@@ -125,6 +127,8 @@ func newListener(epollFd int, handler *Handler, eventCount int, pollWait time.Du
 }
 
 func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
+	defer l.drainRetired()
+
 	events := make([]syscall.EpollEvent, eventCount)
 
 	// wait for epoll to return some events
@@ -142,6 +146,7 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			return
 		}
 
+		l.drainRetired()
 		l.purgeIdle()
 
 		if ec < 1 {
@@ -270,7 +275,11 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 				}
 			}
 
-			cn.tryReleaseReadBuffer()
+			if cn.closed() {
+				cn.releaseReadBuffer()
+			} else {
+				cn.tryReleaseReadBuffer()
+			}
 
 			if cn.heapindex.Load() > HeapRemoved {
 				// reset the timer on the connection
@@ -323,7 +332,7 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 			l.handler.OnText(conn, buf.m.String())
 		}
 
-		buf.m.Reset()
+		buf.resetMessage()
 	case opBinary:
 		if l.handler.OnMessage != nil {
 			l.handler.OnMessage(conn, buf.m.Bytes())
@@ -331,8 +340,9 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 			l.handler.OnBinary(conn, buf.m.Bytes())
 		}
 
-		buf.m.Reset()
+		buf.resetMessage()
 	case opClose:
+		buf.f.Reset()
 		if conn.closed() {
 			return conn.shutdownSocket()
 		} else {
@@ -594,10 +604,24 @@ func (l *listener) pongWs(conn *Conn, buf *rbuf) error {
 	return conn.writeControl(opPong, buf.f.Bytes())
 }
 
-func (l *listener) disconnect(fd int, conn *Conn, derr error) {
-	if l.teardown(fd, conn, derr) {
-		conn.releaseReadBuffer()
+func (l *listener) drainRetired() {
+	l.retiredMu.Lock()
+	if len(l.retired) == 0 {
+		l.retiredMu.Unlock()
+		return
 	}
+	conns := l.retired
+	l.retired = nil
+	l.retiredMu.Unlock()
+
+	for _, c := range conns {
+		c.releaseReadBuffer()
+	}
+}
+
+func (l *listener) disconnect(fd int, conn *Conn, derr error) {
+	l.teardown(fd, conn, derr)
+	conn.releaseReadBuffer()
 }
 
 func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
@@ -623,6 +647,12 @@ func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
 		l.timermu.Lock()
 		l.timerheap.delete(conn)
 		l.timermu.Unlock()
+	}
+
+	if conn.hasreadbuf.Load() {
+		l.retiredMu.Lock()
+		l.retired = append(l.retired, conn)
+		l.retiredMu.Unlock()
 	}
 
 	if l.handler.OnDisconnect != nil {
