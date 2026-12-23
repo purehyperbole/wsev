@@ -20,15 +20,14 @@ var (
 // to handle wrap around ourselves
 type circbuf struct {
 	address uintptr
-	fd      int
 	size    int
 	head    int
 	tail    int
 }
 
 func newCircbuf(size int) (*circbuf, error) {
-	if size%os.Getpagesize() != 0 {
-		return nil, errors.New("buffer size not a multiple of the OS page size")
+	if size <= 0 || size%os.Getpagesize() != 0 {
+		return nil, errors.New("buffer size must be a positive multiple of the OS page size")
 	}
 
 	fd, err := unix.MemfdCreate("wsev buf", 0)
@@ -92,15 +91,17 @@ func newCircbuf(size int) (*circbuf, error) {
 		return nil, err
 	}
 
+	// mmap(2) keeps the mapping valid after fd is closed, so we don't need to
+	// retain a file descriptor per buffer.
+	unix.Close(fd)
+
 	c := &circbuf{
 		address: addr,
-		fd:      fd,
 		size:    size,
 	}
 
 	runtime.SetFinalizer(c, func(c *circbuf) {
 		munmap(c.address, uintptr(c.size*2))
-		unix.Close(c.fd)
 	})
 
 	return c, nil
@@ -163,7 +164,10 @@ func (b *circbuf) read(data []byte) error {
 	copy(data, buffer)
 	b.head = b.head + len(data)
 
-	if b.head > b.size {
+	if b.head == b.tail {
+		b.head = 0
+		b.tail = 0
+	} else if b.head >= b.size {
 		b.head = b.head - b.size
 		b.tail = b.tail - b.size
 	}
@@ -189,7 +193,10 @@ func (b *circbuf) advanceRead(count int) error {
 
 	b.head = b.head + count
 
-	if b.head > b.size {
+	if b.head == b.tail {
+		b.head = 0
+		b.tail = 0
+	} else if b.head >= b.size {
 		b.head = b.head - b.size
 		b.tail = b.tail - b.size
 	}
@@ -208,7 +215,8 @@ func (b *circbuf) advanceWrite(count int) error {
 }
 
 func (b *circbuf) reset() {
-	b.head = b.tail
+	b.head = 0
+	b.tail = 0
 }
 
 func mmap(addr uintptr, length uintptr, prot int, flags int, fd int, offset int64) (uintptr, error) {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -82,7 +83,18 @@ func WithReadBufferSize(size int) option {
 // WithListeners sets the number of listeners, defaults to GOMAXPROCS
 func WithListeners(count int) option {
 	return func(s *Server) {
+		if count < 0 {
+			count = 0
+		}
 		s.listeners = make([]*listener, count)
+	}
+}
+
+// WithCheckOrigin configures a custom Origin validation function for WebSocket upgrade requests.
+// If nil, the default same-origin check is applied when an Origin header is present.
+func WithCheckOrigin(fn func(r *http.Request) bool) option {
+	return func(s *Server) {
+		s.checkOrigin = fn
 	}
 }
 
@@ -129,6 +141,7 @@ type Server struct {
 	rbuffers            sync.Pool
 	wbuffers            sync.Pool
 	handler             *Handler
+	checkOrigin         func(*http.Request) bool
 	listeners           []*listener
 	readDeadline        time.Duration
 	writeBufferDeadline time.Duration
@@ -141,6 +154,10 @@ type Server struct {
 }
 
 func New(handler *Handler, opts ...option) *Server {
+	if handler == nil {
+		handler = &Handler{}
+	}
+
 	s := &Server{
 		handler:             handler,
 		listeners:           make([]*listener, runtime.GOMAXPROCS(0)),
@@ -158,6 +175,11 @@ func New(handler *Handler, opts ...option) *Server {
 		opts[i](s)
 	}
 
+	maxPooledCap := s.readBufferSize * 4
+	if maxPooledCap < 64*1024 {
+		maxPooledCap = 64 * 1024
+	}
+
 	s.rbuffers = sync.Pool{
 		New: func() any {
 			cbuf, err := newCircbuf(s.readBufferSize)
@@ -166,9 +188,11 @@ func New(handler *Handler, opts ...option) *Server {
 			}
 
 			return &rbuf{
-				b: cbuf,
-				f: bytes.NewBuffer(make([]byte, 0, 64)),
-				m: bytes.NewBuffer(make([]byte, 0, s.readBufferSize)),
+				b:       cbuf,
+				f:       bytes.NewBuffer(make([]byte, 0, 64)),
+				m:       bytes.NewBuffer(make([]byte, 0, s.readBufferSize)),
+				initCap: s.readBufferSize,
+				maxCap:  maxPooledCap,
 			}
 		},
 	}
@@ -186,22 +210,81 @@ func New(handler *Handler, opts ...option) *Server {
 }
 
 func (s *Server) Serve(port int) error {
+	if len(s.listeners) < 1 {
+		return errors.New("listener count must be positive")
+	}
+
+	if s.epollEventSize < 1 {
+		return errors.New("epoll event size must be positive")
+	}
+
+	if s.readBufferSize <= 0 || s.readBufferSize%os.Getpagesize() != 0 {
+		return errors.New("read buffer size must be a positive multiple of the OS page size")
+	}
+
 	cleanup := func(listeners []*listener) {
 		for i := 0; i < len(listeners); i++ {
-			unix.Close(listeners[i].fd)
+			if listeners[i] != nil {
+				_ = listeners[i].shutdown()
+				listeners[i] = nil
+			}
 		}
 	}
 
+	lc := net.ListenConfig{
+		Control: func(network, address string, c syscall.RawConn) error {
+			var serr error
+
+			err := c.Control(func(fd uintptr) {
+				// set SO_REUSEPORT so multiple listeners can listen on the same port
+				serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+			})
+
+			if err != nil {
+				return err
+			}
+
+			return serr
+		},
+	}
+
 	for i := 0; i < len(s.listeners); i++ {
-		fd, err := unix.EpollCreate1(0)
+		socket, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
 		if err != nil {
 			cleanup(s.listeners[:i])
 			return err
 		}
 
-		s.listeners[i] = newListener(
+		fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+		if err != nil {
+			_ = socket.Close()
+			cleanup(s.listeners[:i])
+			return err
+		}
+
+		wakefd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+		if err != nil {
+			_ = unix.Close(fd)
+			_ = socket.Close()
+			cleanup(s.listeners[:i])
+			return err
+		}
+
+		err = unix.EpollCtl(fd, syscall.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(wakefd)})
+		if err != nil {
+			_ = unix.Close(wakefd)
+			_ = unix.Close(fd)
+			_ = socket.Close()
+			cleanup(s.listeners[:i])
+			return err
+		}
+
+		l := newListener(
 			fd,
+			wakefd,
+			socket,
 			s.handler,
+			s.checkOrigin,
 			s.epollEventSize,
 			s.epollWaitDuration,
 			&s.rbuffers,
@@ -213,30 +296,13 @@ func (s *Server) Serve(port int) error {
 			s.maxMessageSize,
 		)
 
-		lc := net.ListenConfig{
-			Control: func(network, address string, c syscall.RawConn) error {
-				var serr error
+		s.listeners[i] = l
 
-				err := c.Control(func(fd uintptr) {
-					// set SO_REUSEPORT so multiple listeners can listen on the same port
-					serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-				})
-
-				if err != nil {
-					return err
-				}
-
-				return serr
-			},
-		}
-
-		s.listeners[i].socket, err = lc.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
-		if err != nil {
-			cleanup(s.listeners[:i])
-			return err
-		}
-
-		go s.accept(s.listeners[i])
+		l.wg.Add(1)
+		go func(l *listener) {
+			defer l.wg.Done()
+			s.accept(l)
+		}(l)
 	}
 
 	return nil
@@ -262,20 +328,25 @@ func (s *Server) accept(l *listener) {
 
 		backoff = 0
 
-		l.register(connectionFd(conn), conn)
+		fd, raw := connectionRaw(conn)
+		l.register(fd, raw, conn)
 	}
 }
 
 // Close closes all of the http servers
 func (s *Server) Close() error {
+	var errs []error
+
 	for i := range s.listeners {
-		err := s.listeners[i].shutdown()
-		if err != nil {
-			return err
+		if s.listeners[i] == nil {
+			continue
+		}
+		if err := s.listeners[i].shutdown(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Server) error(err error, isFatal bool) {
@@ -298,7 +369,7 @@ func handshakeEnd(cb *circbuf) int {
 	return i + 4
 }
 
-func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader) error {
+func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func(*http.Request) bool) error {
 	request, err := buf.b.peek(end)
 	if err != nil {
 		return err
@@ -317,6 +388,8 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader) error {
 	if err != nil {
 		return err
 	}
+
+	conn.armWriteDeadline()
 
 	h := r.Header
 
@@ -368,30 +441,42 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader) error {
 
 	// check the client is running websocket version 13
 	if h.Get("Sec-WebSocket-Version") != "13" {
-		return writeHeader(
+		_, _ = fmt.Fprintf(
 			conn.Conn,
+			"HTTP/1.1 %d %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
 			http.StatusUpgradeRequired,
-			errors.New("invalid Sec-Websocket-Version"),
+			http.StatusText(http.StatusUpgradeRequired),
 		)
+		return errors.New("invalid Sec-Websocket-Version")
 	}
 
-	origin := h.Get("Origin")
-	if origin != "" {
-		o, err := url.Parse(origin)
-		if err != nil {
+	if checkOrigin != nil {
+		if !checkOrigin(r) {
 			return writeHeader(
 				conn.Conn,
 				http.StatusForbidden,
-				errors.New("invalid Origin header"),
+				errors.New("origin rejected"),
 			)
 		}
+	} else {
+		origin := h.Get("Origin")
+		if origin != "" {
+			o, err := url.Parse(origin)
+			if err != nil {
+				return writeHeader(
+					conn.Conn,
+					http.StatusForbidden,
+					errors.New("invalid Origin header"),
+				)
+			}
 
-		if o.Host != r.Host {
-			return writeHeader(
-				conn.Conn,
-				http.StatusForbidden,
-				errors.New("origin header does not match hostname"),
-			)
+			if !strings.EqualFold(o.Host, r.Host) {
+				return writeHeader(
+					conn.Conn,
+					http.StatusForbidden,
+					errors.New("origin header does not match hostname"),
+				)
+			}
 		}
 	}
 
@@ -428,15 +513,15 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-func connectionFd(conn net.Conn) int {
+func connectionRaw(conn net.Conn) (int, syscall.RawConn) {
 	sc, ok := conn.(syscall.Conn)
 	if !ok {
-		return -1
+		return -1, nil
 	}
 
 	raw, err := sc.SyscallConn()
 	if err != nil {
-		return -1
+		return -1, nil
 	}
 
 	var fd int
@@ -445,10 +530,10 @@ func connectionFd(conn net.Conn) int {
 	})
 
 	if err != nil {
-		return -1
+		return -1, nil
 	}
 
-	return fd
+	return fd, raw
 }
 
 func writeHeader(conn net.Conn, status int, err error) error {

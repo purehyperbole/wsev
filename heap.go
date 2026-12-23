@@ -16,16 +16,7 @@ func (h *heap) push(key int64, value *Conn) {
 		value: value,
 	})
 
-	for {
-		parent := parentIndex(current)
-
-		if (*h)[parent].key <= key {
-			break
-		}
-
-		h.swap(current, parent)
-		current = parent
-	}
+	h.up(current)
 }
 
 func (h *heap) delete(value *Conn) {
@@ -37,12 +28,12 @@ func (h *heap) delete(value *Conn) {
 	last := len(*h) - 1
 
 	h.swap(current, last)
-
+	(*h)[last] = entry{}
 	*h = (*h)[:last]
 
 	if current < last {
 		h.up(current)
-		h.down(int((*h)[current].value.heapindex.Load()))
+		h.down(current)
 	}
 
 	value.heapindex.Store(HeapRemoved)
@@ -69,7 +60,7 @@ func (h *heap) down(current int) {
 			smallest = rightChildIndex(current)
 		}
 
-		if (*h)[current].key < (*h)[smallest].key {
+		if (*h)[current].key <= (*h)[smallest].key {
 			return
 		}
 
@@ -85,22 +76,16 @@ func (h *heap) increase(value *Conn, key int64) {
 		return
 	}
 
+	old := (*h)[current].key
+	if key == old {
+		return
+	}
+
 	(*h)[current].key = key
-
-	for h.hasLeftChild(current) {
-		smallest := leftChildIndex(current)
-
-		if h.hasRightChild(current) && (*h)[rightChildIndex(current)].key < (*h)[smallest].key {
-			smallest = rightChildIndex(current)
-		}
-
-		if (*h)[current].key < (*h)[smallest].key {
-			break
-		} else {
-			h.swap(current, smallest)
-		}
-
-		current = smallest
+	if key < old {
+		h.up(current)
+	} else {
+		h.down(current)
 	}
 }
 
@@ -109,27 +94,19 @@ func (h *heap) pop() *Conn {
 		return nil
 	}
 
+	last := len(*h) - 1
 	value := (*h)[0].value
-	(*h)[0] = (*h)[len(*h)-1]
-	(*h)[0].value.heapindex.Store(0)
-	*h = (*h)[:len(*h)-1]
 
-	var current int
+	if last > 0 {
+		(*h)[0] = (*h)[last]
+		(*h)[0].value.heapindex.Store(0)
+	}
 
-	for h.hasLeftChild(current) {
-		smallest := leftChildIndex(current)
+	(*h)[last] = entry{}
+	*h = (*h)[:last]
 
-		if h.hasRightChild(current) && (*h)[rightChildIndex(current)].key < (*h)[smallest].key {
-			smallest = rightChildIndex(current)
-		}
-
-		if (*h)[current].key < (*h)[smallest].key {
-			break
-		} else {
-			h.swap(current, smallest)
-		}
-
-		current = smallest
+	if last > 1 {
+		h.down(0)
 	}
 
 	value.heapindex.Store(HeapRemoved)

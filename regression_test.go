@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -163,20 +165,22 @@ func TestStaleTeardownKeepsReusedFd(t *testing.T) {
 	defer unix.Close(epfd)
 
 	l := &listener{
-		fd:      epfd,
 		handler: &Handler{},
+		conns:   newSmap[int, *Conn](),
 	}
+	l.fd.Store(int32(epfd))
+	l.wakefd.Store(-1)
 
 	stale := &Conn{}
 	current := &Conn{}
 
-	l.conns.Store(42, current)
+	l.conns.store(42, current)
 
 	RequireFalse(t, l.teardown(42, stale, nil))
 
-	v, ok := l.conns.Load(42)
+	v, ok := l.conns.load(42)
 	RequireTrue(t, ok)
-	RequireTrue(t, v.(*Conn) == current)
+	RequireTrue(t, v == current)
 }
 
 func TestConnCloseNotifiesDisconnect(t *testing.T) {
@@ -351,6 +355,45 @@ func TestOversizedMessageRejected(t *testing.T) {
 		conn.Close()
 		s.Close()
 	}
+}
+
+func TestOversizedFragmentOverflowRejected(t *testing.T) {
+	s := New(
+		&Handler{},
+		WithListeners(1),
+		WithMaxMessageSize(1024),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	_, err := conn.Write(maskedFrame(opBinary, false, []byte{'a'}))
+	RequireNil(t, err)
+
+	hd, err := newCodec().BuildHeader(header{
+		OpCode: opContinuation,
+		Fin:    true,
+		Masked: true,
+		Length: math.MaxInt64,
+	})
+	RequireNil(t, err)
+
+	_, err = conn.Write(hd)
+	RequireNil(t, err)
+	_, err = conn.Write(make([]byte, 64))
+	RequireNil(t, err)
+
+	got := make([]byte, 4)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	RequireEqual(t, []byte{0x03, 0xf1}, got[2:4])
 }
 
 func TestIdleConnectionPurgedUnderLoad(t *testing.T) {
@@ -664,4 +707,455 @@ func TestServerCloseClosesConnections(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	RequireFalse(t, fatal)
+}
+
+func TestConcurrentCloseAndReadDoesNotTouchReusedFd(t *testing.T) {
+	var mu sync.Mutex
+	var conns []*Conn
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				mu.Lock()
+				conns = append(conns, conn)
+				mu.Unlock()
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		conn, _ := testconn(t, address)
+		defer conn.Close()
+
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			frame := maskedFrame(opBinary, true, []byte("ping"))
+			for j := 0; j < 100; j++ {
+				if _, err := c.Write(frame); err != nil {
+					return
+				}
+			}
+		}(conn)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+
+	mu.Lock()
+	for _, c := range conns {
+		go c.Close()
+		go c.CloseWith(CloseStatusGoingAway, "bye", true)
+	}
+	mu.Unlock()
+
+	wg.Wait()
+}
+
+func TestStreamingClientDoesNotStarveOtherConnections(t *testing.T) {
+	echoch := make(chan []byte, 4)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				if bytes.Equal(msg, []byte("probe")) {
+					echoch <- append([]byte{}, msg...)
+				}
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	flooder, _ := testconn(t, address)
+	defer flooder.Close()
+
+	probe, _ := testconn(t, address)
+	defer probe.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		big := maskedFrame(opBinary, true, bytes.Repeat([]byte{'Z'}, 32*1024))
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := flooder.Write(big); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		_, err := probe.Write(maskedFrame(opBinary, true, []byte("probe")))
+		RequireNil(t, err)
+
+		got, err := timeoutValue(echoch, 2*time.Second)
+		RequireNil(t, err)
+		RequireEqual(t, []byte("probe"), *got)
+	}
+
+	close(stop)
+	flooder.Close()
+	wg.Wait()
+}
+
+func TestPollHupDoesNotDropFinalMessage(t *testing.T) {
+	msgch := make(chan []byte, 1)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				msgch <- append([]byte{}, msg...)
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, _ := testconn(t, address)
+
+	payload := []byte("final-message-before-close")
+	_, err := conn.Write(maskedFrame(opBinary, true, payload))
+	RequireNil(t, err)
+	RequireNil(t, conn.Close())
+
+	got, err := timeoutValue(msgch, time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, payload, *got)
+}
+
+func TestReadBufferReleasedOnClientCloseAndExternalClose(t *testing.T) {
+	opench := make(chan *Conn, 2)
+	closech := make(chan *Conn, 2)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- conn
+			},
+		},
+		WithListeners(1),
+		WithEpollWaitDuration(5*time.Millisecond),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	// 1. Client sends a Close frame with a valid 2-byte status code (1000).
+	c1, _ := testconn(t, address)
+	defer c1.Close()
+	sc1, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	_, err = c1.Write(maskedFrame(opClose, true, []byte{0x03, 0xe8}))
+	RequireNil(t, err)
+
+	_, err = timeoutValue(closech, time.Second)
+	RequireNil(t, err)
+
+	time.Sleep(30 * time.Millisecond)
+	RequireFalse(t, (*sc1).hasreadbuf.Load())
+
+	// 2. Client sends a partial frame so readbuf stays held, then server calls Close() externally.
+	c2, _ := testconn(t, address)
+	defer c2.Close()
+	sc2, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	partial := maskedFrame(opBinary, true, bytes.Repeat([]byte{'A'}, 100))
+	_, err = c2.Write(partial[:20])
+	RequireNil(t, err)
+
+	time.Sleep(30 * time.Millisecond)
+	RequireTrue(t, (*sc2).hasreadbuf.Load())
+
+	RequireNil(t, (*sc2).Close())
+
+	deadline := time.Now().Add(time.Second)
+	for (*sc2).hasreadbuf.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	RequireFalse(t, (*sc2).hasreadbuf.Load())
+}
+
+func TestOversizedMessageBufferCapacityNotRetained(t *testing.T) {
+	msgch := make(chan int, 1)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				msgch <- len(msg)
+			},
+		},
+		WithListeners(1),
+		WithReadBufferSize(4096),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, _ := testconn(t, address)
+	defer conn.Close()
+
+	big := bytes.Repeat([]byte{'X'}, 256*1024)
+	_, err := conn.Write(maskedFrame(opBinary, true, big))
+	RequireNil(t, err)
+
+	n, err := timeoutValue(msgch, 2*time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, len(big), *n)
+
+	rb := s.rbuffers.Get().(*rbuf)
+	defer s.rbuffers.Put(rb)
+	RequireTrue(t, rb.m.Cap() <= rb.maxCap)
+}
+
+func TestClosingHandshakeCompletesCleanly(t *testing.T) {
+	opench := make(chan *Conn, 1)
+	closech := make(chan error, 1)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- err
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	sc, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	// Initiate closing handshake without disconnecting yet.
+	RequireNil(t, (*sc).CloseWith(CloseStatusNormalClosure, "goodbye", false))
+
+	// Read server's Close frame.
+	got := make([]byte, 2+2+len("goodbye"))
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	RequireEqual(t, []byte{0x03, 0xe8}, got[2:4])
+
+	// Peer sends a data frame (must be ignored) followed by its Close reply.
+	_, err = conn.Write(maskedFrame(opBinary, true, []byte("ignored")))
+	RequireNil(t, err)
+	_, err = conn.Write(maskedFrame(opClose, true, []byte{0x03, 0xe8}))
+	RequireNil(t, err)
+
+	derr, err := timeoutValue(closech, time.Second)
+	RequireNil(t, err)
+	RequireNil(t, *derr)
+}
+
+func TestIdleTimeoutReportsErrorAndValidCloseCode(t *testing.T) {
+	closech := make(chan error, 1)
+
+	s := New(
+		&Handler{
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- err
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	got := make([]byte, 4)
+	conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_, err := io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	// Must not send forbidden 1006 (0x03 0xee); sends 1001 Going Away (0x03 0xe9).
+	RequireEqual(t, []byte{0x03, 0xe9}, got[2:4])
+
+	derr, err := timeoutValue(closech, 2*time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, ErrConnectionTimeout, *derr)
+}
+
+func TestCloseReasonTruncatedToControlLimit(t *testing.T) {
+	opench := make(chan *Conn, 1)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	sc, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	// 50 three-byte UTF-8 runes = 150 bytes > 123 byte limit.
+	longReason := string(bytes.Repeat([]byte("€"), 50))
+	RequireNil(t, (*sc).CloseWith(CloseStatusNormalClosure, longReason, true))
+
+	hdr := make([]byte, 2)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, hdr)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), hdr[0])
+	RequireTrue(t, hdr[1] <= 125)
+
+	payload := make([]byte, hdr[1])
+	_, err = io.ReadFull(rb, payload)
+	RequireNil(t, err)
+	RequireTrue(t, utf8.Valid(payload[2:]))
+}
+
+func TestServerLifecycleAndOptionsValidation(t *testing.T) {
+	// Close before Serve must not panic.
+	s := New(nil, WithListeners(1))
+	RequireNil(t, s.Close())
+
+	// Invalid options return errors from Serve instead of panicking later.
+	RequireNotNil(t, New(nil, WithListeners(0)).Serve(0))
+	RequireNotNil(t, New(nil, WithListeners(1), WithEpollEventSize(0)).Serve(0))
+	RequireNotNil(t, New(nil, WithListeners(1), WithReadBufferSize(123)).Serve(0))
+
+	// Close wakes a listener with a long epollWaitDuration immediately.
+	s = New(nil, WithListeners(1), WithEpollWaitDuration(10*time.Second))
+	port, _ := nexttestport()
+	RequireNil(t, s.Serve(port))
+
+	start := time.Now()
+	RequireNil(t, s.Close())
+	RequireTrue(t, time.Since(start) < time.Second)
+
+	// Calling Close a second time is safe.
+	RequireNil(t, s.Close())
+}
+
+func TestHandshakeOriginAndVersionHeader(t *testing.T) {
+	s := New(
+		&Handler{},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+		WithCheckOrigin(func(r *http.Request) bool {
+			return r.Header.Get("Origin") == "https://allowed.example"
+		}),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	// Allowed cross-origin passes.
+	c1, err := net.Dial("tcp", address)
+	RequireNil(t, err)
+	defer c1.Close()
+
+	fmt.Fprintf(c1, "GET / HTTP/1.1\r\nHost: %s\r\nOrigin: https://allowed.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", address, enc.EncodeToString(make([]byte, 16)))
+	c1.SetReadDeadline(time.Now().Add(time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	RequireNil(t, err)
+	RequireEqual(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	// Unsupported version includes Sec-WebSocket-Version: 13 header per RFC 6455 §4.4.
+	c2, err := net.Dial("tcp", address)
+	RequireNil(t, err)
+	defer c2.Close()
+
+	fmt.Fprintf(c2, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: %s\r\n\r\n", address, enc.EncodeToString(make([]byte, 16)))
+	c2.SetReadDeadline(time.Now().Add(time.Second))
+	resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+	RequireNil(t, err)
+	RequireEqual(t, http.StatusUpgradeRequired, resp2.StatusCode)
+	RequireEqual(t, "13", resp2.Header.Get("Sec-WebSocket-Version"))
+}
+
+func TestConnGetSetConcurrent(t *testing.T) {
+	c := &Conn{}
+	RequireNil(t, c.Get())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if j%3 == 0 {
+					c.Set(nil)
+				} else if j%2 == 0 {
+					c.Set(id)
+				} else {
+					c.Set("val")
+				}
+				_ = c.Get()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestIsValidCloseStatus(t *testing.T) {
+	RequireTrue(t, isValidCloseStatus(CloseStatusNormalClosure))
+	RequireTrue(t, isValidCloseStatus(CloseStatusTryAgainLater))
+	RequireTrue(t, isValidCloseStatus(3000))
+	RequireTrue(t, isValidCloseStatus(4999))
+
+	RequireFalse(t, isValidCloseStatus(999))
+	RequireFalse(t, isValidCloseStatus(CloseStatusNoStatusReceived))
+	RequireFalse(t, isValidCloseStatus(CloseStatusAbnormalClosure))
+	RequireFalse(t, isValidCloseStatus(CloseStatusTLSHandshake))
+	RequireFalse(t, isValidCloseStatus(2999))
+	RequireFalse(t, isValidCloseStatus(5000))
 }
