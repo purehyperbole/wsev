@@ -189,8 +189,7 @@ func New(handler *Handler, opts ...option) *Server {
 
 			return &rbuf{
 				b:       cbuf,
-				f:       bytes.NewBuffer(make([]byte, 0, 64)),
-				m:       bytes.NewBuffer(make([]byte, 0, s.readBufferSize)),
+				m:       make([]byte, 0, s.readBufferSize),
 				initCap: s.readBufferSize,
 				maxCap:  maxPooledCap,
 			}

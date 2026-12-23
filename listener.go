@@ -2,7 +2,6 @@ package wsev
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -345,7 +343,7 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 		return ErrConnectionAlreadyClosed
 	}
 
-	op, err := l.assembleFrame(conn, buf)
+	op, payload, inlineConsume, err := l.assembleFrame(conn, buf)
 	if err != nil {
 		ce, ok := err.(*closeError)
 		if !ok {
@@ -373,39 +371,55 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 
 	if conn.closing() && op != opClose {
 		// if we have a non-close frame after we have started the closing handshake, skip it
-		switch op {
-		case opText, opBinary:
-			buf.resetMessage()
-		case opPing, opPong:
-			buf.f.Reset()
+		if inlineConsume > 0 {
+			_ = buf.b.advanceRead(inlineConsume)
+		} else {
+			switch op {
+			case opText, opBinary:
+				buf.resetMessage()
+			case opPing, opPong:
+				buf.resetControl()
+			}
 		}
 		return nil
 	}
 
 	switch op {
 	case opText:
-		if !utf8.Valid(buf.m.Bytes()) {
-			buf.resetMessage()
+		if !isValidUTF8(payload) {
+			if inlineConsume > 0 {
+				_ = buf.b.advanceRead(inlineConsume)
+			} else {
+				buf.resetMessage()
+			}
 			return conn.CloseWith(CloseStatusInvalidFramePayloadData, "invalid utf8 payload", false)
 		}
 
 		if l.handler.OnMessage != nil {
-			l.handler.OnMessage(conn, buf.m.Bytes())
+			l.handler.OnMessage(conn, payload)
 		} else if l.handler.OnText != nil {
-			l.handler.OnText(conn, buf.m.String())
+			l.handler.OnText(conn, string(payload))
 		}
 
-		buf.resetMessage()
+		if inlineConsume > 0 {
+			_ = buf.b.advanceRead(inlineConsume)
+		} else {
+			buf.resetMessage()
+		}
 	case opBinary:
 		if l.handler.OnMessage != nil {
-			l.handler.OnMessage(conn, buf.m.Bytes())
+			l.handler.OnMessage(conn, payload)
 		} else if l.handler.OnBinary != nil {
-			l.handler.OnBinary(conn, buf.m.Bytes())
+			l.handler.OnBinary(conn, payload)
 		}
 
-		buf.resetMessage()
+		if inlineConsume > 0 {
+			_ = buf.b.advanceRead(inlineConsume)
+		} else {
+			buf.resetMessage()
+		}
 	case opClose:
-		buf.f.Reset()
+		buf.resetControl()
 		if conn.closing() {
 			conn.close()
 			_ = conn.shutdownSocket()
@@ -416,10 +430,11 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 		return conn.CloseWith(CloseStatusNormalClosure, "normal closure", true)
 	case opPing:
 		if conn.closing() {
+			buf.resetControl()
 			return nil
 		}
 
-		err = l.pongWs(conn, buf)
+		err = l.pongWs(conn, payload)
 		if err != nil {
 			return err
 		}
@@ -428,13 +443,13 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 			l.handler.OnPing(conn)
 		}
 
-		buf.f.Reset()
+		buf.resetControl()
 	case opPong:
 		if l.handler.OnPong != nil {
 			l.handler.OnPong(conn)
 		}
 
-		buf.f.Reset()
+		buf.resetControl()
 	case opContinuation:
 		return nil
 	}
@@ -442,44 +457,46 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 	return nil
 }
 
-// reads a frame and outputs its payload into a frame, text or binary buffer
-func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
+// assembleFrame decodes and unmasks a frame. For complete unfragmented data frames
+// that fit in the circular read buffer, it unmasks in place and returns inlineConsume > 0
+// to avoid copying into buf.m; larger or fragmented frames use a fused copy+unmask pass.
+func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, error) {
 	err := l.codec.ReadHeader(&buf.h, buf.b)
 	if err != nil {
-		return 0, err
+		return 0, nil, 0, err
 	}
 
 	// validate this frame after we have read data to avoid
 	// epoll waking us up again to read the remaining bytes
 	if buf.h.Rsv > 0 {
 		// we don't support rsv bits > 0
-		return 0, ErrInvalidRSVBits
+		return 0, nil, 0, ErrInvalidRSVBits
 	}
 
 	if !buf.h.Masked {
-		return 0, ErrUnmaskedFrame
+		return 0, nil, 0, ErrUnmaskedFrame
 	}
 
 	if buf.h.isReserved() {
 		// reserved op code used
-		return 0, ErrInvalidOpCode
+		return 0, nil, 0, ErrInvalidOpCode
 	}
 
 	if buf.h.isControl() {
 		if !buf.h.Fin {
 			// control frames cannot be fragmented
-			return 0, ErrInvalidContinuation
+			return 0, nil, 0, ErrInvalidContinuation
 		}
 		if buf.h.Length > 125 {
 			// control frames cannot have payloads over 125 bytes
-			return 0, ErrInvalidControlLength
+			return 0, nil, 0, ErrInvalidControlLength
 		}
 		if buf.h.OpCode == opClose && buf.h.Length == 1 {
-			return 0, ErrInvalidCloseReason
+			return 0, nil, 0, ErrInvalidCloseReason
 		}
 	}
 
-	var buffer *bytes.Buffer
+	var isMessage bool
 
 	switch buf.h.OpCode {
 	case opText, opBinary:
@@ -488,7 +505,7 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 			// if this is a text or binary message and not final
 			// and we coudln't set the op code for a continuation
 			// due to an existing cotinuation, fail
-			return 0, ErrInvalidContinuation
+			return 0, nil, 0, ErrInvalidContinuation
 		}
 
 		if !buf.h.Fin {
@@ -499,99 +516,114 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 			conn.resetContinuation()
 		}
 
-		buffer = buf.m
+		isMessage = true
 	case opContinuation:
 		if conn.continuation() == 0 {
 			// we've received a continuation frame
 			// that was not started with a text or
 			// binary op frame, so fail
-			return 0, ErrInvalidContinuation
-		} else {
-			// select the message buffer to write the continuation
-			// payload into
-			buffer = buf.m
+			return 0, nil, 0, ErrInvalidContinuation
+		}
 
-			if buf.h.Fin {
-				// we've reached the last continuation frame
-				// so reset the op code and give this header
-				// its real opcode
-				buf.h.OpCode = conn.continuation()
-				conn.resetContinuation()
+		isMessage = true
+
+		if buf.h.Fin {
+			// we've reached the last continuation frame
+			// so reset the op code and give this header
+			// its real opcode
+			buf.h.OpCode = conn.continuation()
+			conn.resetContinuation()
+		}
+	}
+
+	if isMessage && l.maxMessage > 0 && (buf.h.remaining < 0 || buf.h.remaining > l.maxMessage-int64(len(buf.m))) {
+		return 0, nil, 0, ErrMessageTooBig
+	}
+
+	buffered := buf.b.buffered()
+
+	// Zero-copy fast path: single complete data frame already buffered in circbuf.
+	if isMessage && len(buf.m) == 0 && buf.h.Fin && buf.h.remaining == buf.h.Length && buf.h.remaining <= int64(buffered) {
+		n := int(buf.h.remaining)
+		var payload []byte
+		if n > 0 {
+			payload, err = buf.b.peek(n)
+			if err != nil {
+				return 0, nil, 0, err
+			}
+			if buf.h.Masked {
+				maskBytes(payload, buf.h.Mask, 0)
 			}
 		}
-	default:
-		// use our frame buffer here
-		buffer = buf.f
+
+		op := buf.h.OpCode
+		buf.h.reset()
+		return op, payload, n, nil
 	}
 
-	if buffer == buf.m && l.maxMessage > 0 && (buf.h.remaining < 0 || buf.h.remaining > l.maxMessage-int64(buf.m.Len())) {
-		return 0, ErrMessageTooBig
+	// Fused copy + unmask path for multi-chunk, fragmented, or control frames.
+	chunk := buffered
+	if buf.h.remaining < int64(chunk) {
+		chunk = int(buf.h.remaining)
 	}
 
-	// copy our buffered frame data to our message buffer
-	if buf.h.remaining <= int64(buf.b.buffered()) {
-		n := int(buf.h.remaining)
-		peeked, err := buf.b.peek(n)
+	if chunk > 0 {
+		peeked, err := buf.b.peek(chunk)
 		if err != nil {
-			return 0, err
+			return 0, nil, 0, err
 		}
 
-		_, _ = buffer.Write(peeked)
-
-		buf.b.advanceRead(n)
-
-		buf.h.remaining = 0
-	} else {
-		n := buf.b.buffered()
-		peeked, err := buf.b.peek(n)
-		if err != nil {
-			return 0, err
+		offset := int(buf.h.Length - buf.h.remaining)
+		var dst []byte
+		if isMessage {
+			dst = buf.growMessage(chunk)
+		} else {
+			dst = buf.f[buf.flen : buf.flen+chunk]
+			buf.flen += chunk
 		}
 
-		_, _ = buffer.Write(peeked)
+		if buf.h.Masked {
+			maskBytesCopy(dst, peeked, buf.h.Mask, offset)
+		} else {
+			copy(dst, peeked)
+		}
 
-		buf.h.remaining -= int64(n)
+		buf.h.remaining -= int64(chunk)
 
-		err = buf.b.advanceRead(n)
-		if err != nil {
-			return 0, err
+		if err = buf.b.advanceRead(chunk); err != nil {
+			return 0, nil, 0, err
 		}
 	}
 
 	if buf.h.remaining > 0 {
 		// we haven't finished this frame yet, so wait
 		// for more data be buffered if available
-		return 0, ErrDataNeeded
+		return 0, nil, 0, ErrDataNeeded
 	}
 
-	defer buf.h.reset()
+	op := buf.h.OpCode
+	buf.h.reset()
 
-	if buf.h.Masked {
-		// apply mask to frame we've just read
-		cipher(
-			buffer.Bytes()[buffer.Len()-int(buf.h.Length):],
-			buf.h.Mask,
-			0,
-		)
+	if isMessage {
+		return op, buf.m, 0, nil
 	}
 
-	// validate the payload
-	switch buf.h.OpCode {
-	case opClose:
-		if buf.f.Len() >= 2 {
-			code := CloseStatus(binary.BigEndian.Uint16(buf.f.Bytes()[:2]))
+	payload := buf.f[:buf.flen]
 
-			if !isValidCloseStatus(code) {
-				return 0, ErrInvalidCloseReason
-			}
+	// validate control payload
+	if op == opClose && len(payload) >= 2 {
+		code := CloseStatus(binary.BigEndian.Uint16(payload[:2]))
 
-			if !utf8.Valid(buf.f.Bytes()[2:]) {
-				return 0, ErrInvalidCloseEncoding
-			}
+		if !isValidCloseStatus(code) {
+			return 0, nil, 0, ErrInvalidCloseReason
+		}
+
+		if !isValidUTF8(payload[2:]) {
+			return 0, nil, 0, ErrInvalidCloseEncoding
 		}
 	}
 
-	return buf.h.OpCode, nil
+	return op, payload, 0, nil
 }
 
 func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
@@ -696,8 +728,8 @@ func (l *listener) error(err error, isFatal bool) {
 	}
 }
 
-func (l *listener) pongWs(conn *Conn, buf *rbuf) error {
-	return conn.writeControl(opPong, buf.f.Bytes())
+func (l *listener) pongWs(conn *Conn, payload []byte) error {
+	return conn.writeControl(opPong, payload)
 }
 
 func (l *listener) drainRetired() {

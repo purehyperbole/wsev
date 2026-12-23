@@ -2,7 +2,6 @@ package wsev
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
@@ -20,22 +19,44 @@ const (
 	HeapUnassigned int32 = -2
 )
 
-// holds a reader, frame and message buffer
+// holds a reader, control frame and message buffer
 type rbuf struct {
 	h       header
 	b       *circbuf
-	f       *bytes.Buffer
-	m       *bytes.Buffer
+	f       [125]byte
+	flen    int
+	m       []byte
 	initCap int
 	maxCap  int
 }
 
+func (r *rbuf) resetControl() {
+	r.flen = 0
+}
+
 func (r *rbuf) resetMessage() {
-	if r.maxCap > 0 && r.m.Cap() > r.maxCap {
-		r.m = bytes.NewBuffer(make([]byte, 0, r.initCap))
+	if r.maxCap > 0 && cap(r.m) > r.maxCap {
+		r.m = make([]byte, 0, r.initCap)
 	} else {
-		r.m.Reset()
+		r.m = r.m[:0]
 	}
+}
+
+func (r *rbuf) growMessage(n int) []byte {
+	oldLen := len(r.m)
+	needed := oldLen + n
+	if needed > cap(r.m) {
+		newCap := cap(r.m) * 2
+		if newCap < needed {
+			newCap = needed
+		}
+		next := make([]byte, needed, newCap)
+		copy(next, r.m)
+		r.m = next
+		return r.m[oldLen:needed]
+	}
+	r.m = r.m[:needed]
+	return r.m[oldLen:needed]
 }
 
 // holds a write buffer and codec
@@ -533,7 +554,7 @@ func (c *Conn) releaseReadBuffer() {
 
 	c.readbuf.h.reset()
 	c.readbuf.b.reset()
-	c.readbuf.f.Reset()
+	c.readbuf.resetControl()
 	c.readbuf.resetMessage()
 	c.readbufpool.Put(c.readbuf)
 	c.readbuf = nil
@@ -541,7 +562,7 @@ func (c *Conn) releaseReadBuffer() {
 }
 
 func (c *Conn) tryReleaseReadBuffer() {
-	if c.readbuf == nil || c.readbuf.h.remaining > 0 || c.readbuf.b.buffered() > 0 || c.readbuf.f.Len() > 0 || c.readbuf.m.Len() > 0 {
+	if c.readbuf == nil || c.readbuf.h.remaining > 0 || c.readbuf.b.buffered() > 0 || c.readbuf.flen > 0 || len(c.readbuf.m) > 0 {
 		return
 	}
 
