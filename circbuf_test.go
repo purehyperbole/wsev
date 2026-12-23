@@ -117,3 +117,67 @@ func TestCircbufFailedCreateDoesNotLeak(t *testing.T) {
 		t.Fatalf("leaked %d file descriptors", len(after)-len(before))
 	}
 }
+
+func TestCircbufResetAndExactBoundary(t *testing.T) {
+	page := os.Getpagesize()
+	buf, err := newCircbuf(page)
+	RequireNil(t, err)
+
+	// Fill exact size, read exact size, then wrap and reset repeatedly.
+	full := make([]byte, page)
+	rand.Read(full)
+
+	for i := 0; i < 10; i++ {
+		RequireNil(t, buf.write(full))
+		out := make([]byte, page)
+		RequireNil(t, buf.read(out))
+		AssertEqual(t, full, out)
+		RequireEqual(t, 0, buf.head)
+		RequireEqual(t, 0, buf.tail)
+	}
+
+	// Advance past size boundary so tail > size, then reset and write full page.
+	half := full[:page/2]
+	RequireNil(t, buf.write(half))
+	RequireNil(t, buf.advanceRead(len(half)-100))
+	RequireNil(t, buf.write(full[:page-100]))
+	RequireTrue(t, buf.tail > buf.size)
+
+	buf.reset()
+	RequireEqual(t, 0, buf.head)
+	RequireEqual(t, 0, buf.tail)
+
+	RequireNil(t, buf.write(full))
+	out := make([]byte, page)
+	RequireNil(t, buf.read(out))
+	AssertEqual(t, full, out)
+}
+
+func TestCircbufDoesNotHoldMemfd(t *testing.T) {
+	before, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("no /proc/self/fd")
+	}
+
+	bufs := make([]*circbuf, 64)
+	for i := range bufs {
+		bufs[i], err = newCircbuf(os.Getpagesize())
+		RequireNil(t, err)
+	}
+
+	after, err := os.ReadDir("/proc/self/fd")
+	RequireNil(t, err)
+
+	if len(after) > len(before)+5 {
+		t.Fatalf("circbuf retained %d file descriptors", len(after)-len(before))
+	}
+
+	// Verify buffers remain writable after memfd close.
+	data := []byte("hello circbuf")
+	for _, b := range bufs {
+		RequireNil(t, b.write(data))
+		got := make([]byte, len(data))
+		RequireNil(t, b.read(got))
+		AssertEqual(t, data, got)
+	}
+}
