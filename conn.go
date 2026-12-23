@@ -54,6 +54,9 @@ type Conn struct {
 	net.Conn
 	fd             int                // file descriptor
 	raw            syscall.RawConn    // raw conn guarding fd lifetime
+	rawReadFn      func(uintptr)      // cached callback for raw.Control in buffer()
+	readN          int                // bytes read by rawReadFn (listener goroutine only)
+	readErr        error              // error from rawReadFn (listener goroutine only)
 	value          atomic.Value       // user defined value
 	readbufpool    *sync.Pool         // read buffer pool
 	writebufpool   *sync.Pool         // write buffer pool
@@ -87,6 +90,12 @@ func newBufConn(conn net.Conn, fd int, raw syscall.RawConn, readbufpool, writebu
 	}
 
 	c.heapindex.Store(HeapUnassigned)
+
+	if raw != nil {
+		c.rawReadFn = func(fd uintptr) {
+			c.readN, c.readErr = syscall.Read(int(fd), c.readbuf.b.next())
+		}
+	}
 
 	return c
 }
@@ -315,12 +324,10 @@ func (c *Conn) buffer() error {
 	var rerr error
 
 	if c.raw != nil {
-		err := c.raw.Control(func(fd uintptr) {
-			n, rerr = syscall.Read(int(fd), buf.b.next())
-		})
-		if err != nil {
+		if err := c.raw.Control(c.rawReadFn); err != nil {
 			return err
 		}
+		n, rerr = c.readN, c.readErr
 	} else {
 		n, rerr = syscall.Read(c.fd, buf.b.next())
 	}
