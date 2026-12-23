@@ -58,23 +58,26 @@ const (
 	CloseStatusTLSHandshake            CloseStatus = 1015
 )
 
-var validCloseStatus = map[CloseStatus]struct{}{
-	CloseStatusNormalClosure:           {},
-	CloseStatusGoingAway:               {},
-	CloseStatusProtocolError:           {},
-	CloseStatusUnsupportedData:         {},
-	CloseStatusInvalidFramePayloadData: {},
-	CloseStatusPolicyViolation:         {},
-	CloseStatusMessageTooBig:           {},
-	CloseStatusMandatoryExtension:      {},
-	CloseStatusInternalServerErr:       {},
-	CloseStatusServiceRestart:          {},
-	CloseStatusTryAgainLater:           {},
-}
+func isValidCloseStatus(code CloseStatus) bool {
+	if code >= 3000 && code < 5000 {
+		return true
+	}
 
-func init() {
-	for cs := CloseStatus(3000); cs < CloseStatus(5000); cs++ {
-		validCloseStatus[cs] = struct{}{}
+	switch code {
+	case CloseStatusNormalClosure,
+		CloseStatusGoingAway,
+		CloseStatusProtocolError,
+		CloseStatusUnsupportedData,
+		CloseStatusInvalidFramePayloadData,
+		CloseStatusPolicyViolation,
+		CloseStatusMessageTooBig,
+		CloseStatusMandatoryExtension,
+		CloseStatusInternalServerErr,
+		CloseStatusServiceRestart,
+		CloseStatusTryAgainLater:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -87,7 +90,7 @@ type header struct {
 	Masked    bool
 	Mask      [4]byte
 	Length    int64
-	remaining int
+	remaining int64
 }
 
 func (h *header) isControl() bool {
@@ -165,7 +168,7 @@ func (c *codec) ReadHeader(h *header, cb *circbuf) error {
 	}
 
 	if extra == 0 {
-		h.remaining = int(h.Length)
+		h.remaining = h.Length
 		return cb.advanceRead(2)
 	}
 
@@ -195,7 +198,7 @@ func (c *codec) ReadHeader(h *header, cb *circbuf) error {
 		}
 	}
 
-	h.remaining = int(h.Length)
+	h.remaining = h.Length
 	return cb.advanceRead(2 + extra)
 }
 
@@ -213,41 +216,50 @@ func (c *codec) WriteHeader(w io.Writer, h header) error {
 }
 
 func (c *codec) BuildHeader(h header) ([]byte, error) {
+	n, err := encodeHeader(c.wbts, h)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.wbts[:n], nil
+}
+
+func encodeHeader(dst []byte, h header) (int, error) {
 	// reset the first byte
-	c.wbts[0] = 0
+	dst[0] = 0
 
 	if h.Fin {
-		c.wbts[0] |= bit0
+		dst[0] |= bit0
 	}
-	c.wbts[0] |= h.Rsv << 4
-	c.wbts[0] |= byte(h.OpCode)
+	dst[0] |= h.Rsv << 4
+	dst[0] |= byte(h.OpCode)
 
 	var n int
 	switch {
 	case h.Length <= len7:
-		c.wbts[1] = byte(h.Length)
+		dst[1] = byte(h.Length)
 		n = 2
 
 	case h.Length <= len16:
-		c.wbts[1] = 126
-		binary.BigEndian.PutUint16(c.wbts[2:4], uint16(h.Length))
+		dst[1] = 126
+		binary.BigEndian.PutUint16(dst[2:4], uint16(h.Length))
 		n = 4
 
 	case h.Length <= len64:
-		c.wbts[1] = 127
-		binary.BigEndian.PutUint64(c.wbts[2:10], uint64(h.Length))
+		dst[1] = 127
+		binary.BigEndian.PutUint64(dst[2:10], uint64(h.Length))
 		n = 10
 
 	default:
-		return nil, ErrHeaderLengthUnexpected
+		return 0, ErrHeaderLengthUnexpected
 	}
 
 	if h.Masked {
-		c.wbts[1] |= bit0
-		n += copy(c.wbts[n:], h.Mask[:])
+		dst[1] |= bit0
+		n += copy(dst[n:], h.Mask[:])
 	}
 
-	return c.wbts[:n], nil
+	return n, nil
 }
 
 // Cipher applies XOR cipher to the payload using mask.
