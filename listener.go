@@ -410,33 +410,35 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 		buffer = buf.f
 	}
 
-	if buffer == buf.m && l.maxMessage > 0 && int64(buf.m.Len())+int64(buf.h.remaining) > l.maxMessage {
+	if buffer == buf.m && l.maxMessage > 0 && (buf.h.remaining < 0 || buf.h.remaining > l.maxMessage-int64(buf.m.Len())) {
 		return 0, ErrMessageTooBig
 	}
 
 	// copy our buffered frame data to our message buffer
-	if int64(buf.h.remaining) <= int64(buf.b.buffered()) {
-		peeked, err := buf.b.peek(buf.h.remaining)
+	if buf.h.remaining <= int64(buf.b.buffered()) {
+		n := int(buf.h.remaining)
+		peeked, err := buf.b.peek(n)
 		if err != nil {
 			return 0, err
 		}
 
 		_, _ = buffer.Write(peeked)
 
-		buf.b.advanceRead(buf.h.remaining)
+		buf.b.advanceRead(n)
 
 		buf.h.remaining = 0
 	} else {
-		peeked, err := buf.b.peek(buf.b.buffered())
+		n := buf.b.buffered()
+		peeked, err := buf.b.peek(n)
 		if err != nil {
 			return 0, err
 		}
 
 		_, _ = buffer.Write(peeked)
 
-		buf.h.remaining = buf.h.remaining - buf.b.buffered()
+		buf.h.remaining -= int64(n)
 
-		err = buf.b.advanceRead(buf.b.buffered())
+		err = buf.b.advanceRead(n)
 		if err != nil {
 			return 0, err
 		}

@@ -87,7 +87,7 @@ type header struct {
 	Masked    bool
 	Mask      [4]byte
 	Length    int64
-	remaining int
+	remaining int64
 }
 
 func (h *header) isControl() bool {
@@ -165,7 +165,7 @@ func (c *codec) ReadHeader(h *header, cb *circbuf) error {
 	}
 
 	if extra == 0 {
-		h.remaining = int(h.Length)
+		h.remaining = h.Length
 		return cb.advanceRead(2)
 	}
 
@@ -195,7 +195,7 @@ func (c *codec) ReadHeader(h *header, cb *circbuf) error {
 		}
 	}
 
-	h.remaining = int(h.Length)
+	h.remaining = h.Length
 	return cb.advanceRead(2 + extra)
 }
 

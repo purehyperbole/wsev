@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -351,6 +352,45 @@ func TestOversizedMessageRejected(t *testing.T) {
 		conn.Close()
 		s.Close()
 	}
+}
+
+func TestOversizedFragmentOverflowRejected(t *testing.T) {
+	s := New(
+		&Handler{},
+		WithListeners(1),
+		WithMaxMessageSize(1024),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	_, err := conn.Write(maskedFrame(opBinary, false, []byte{'a'}))
+	RequireNil(t, err)
+
+	hd, err := newCodec().BuildHeader(header{
+		OpCode: opContinuation,
+		Fin:    true,
+		Masked: true,
+		Length: math.MaxInt64,
+	})
+	RequireNil(t, err)
+
+	_, err = conn.Write(hd)
+	RequireNil(t, err)
+	_, err = conn.Write(make([]byte, 64))
+	RequireNil(t, err)
+
+	got := make([]byte, 4)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	RequireEqual(t, []byte{0x03, 0xf1}, got[2:4])
 }
 
 func TestIdleConnectionPurgedUnderLoad(t *testing.T) {
