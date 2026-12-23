@@ -1146,3 +1146,17 @@ func TestConnGetSetConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestIsValidCloseStatus(t *testing.T) {
+	RequireTrue(t, isValidCloseStatus(CloseStatusNormalClosure))
+	RequireTrue(t, isValidCloseStatus(CloseStatusTryAgainLater))
+	RequireTrue(t, isValidCloseStatus(3000))
+	RequireTrue(t, isValidCloseStatus(4999))
+
+	RequireFalse(t, isValidCloseStatus(999))
+	RequireFalse(t, isValidCloseStatus(CloseStatusNoStatusReceived))
+	RequireFalse(t, isValidCloseStatus(CloseStatusAbnormalClosure))
+	RequireFalse(t, isValidCloseStatus(CloseStatusTLSHandshake))
+	RequireFalse(t, isValidCloseStatus(2999))
+	RequireFalse(t, isValidCloseStatus(5000))
+}

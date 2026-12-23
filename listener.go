@@ -580,8 +580,7 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 		if buf.f.Len() >= 2 {
 			code := CloseStatus(binary.BigEndian.Uint16(buf.f.Bytes()[:2]))
 
-			_, valid := validCloseStatus[code]
-			if !valid {
+			if !isValidCloseStatus(code) {
 				return 0, ErrInvalidCloseReason
 			}
 

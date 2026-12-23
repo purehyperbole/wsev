@@ -62,6 +62,7 @@ type Conn struct {
 	quit           func(*Conn, error) // quit callback
 	flush          time.Duration      // flush interval
 	writeDeadline  time.Duration      // write deadline
+	flushTimer     *time.Timer        // reusable flush timer (guarded by mutex)
 	lastActivity   int64              // monotonic ns timestamp of last timer heap update
 	mutex          sync.Mutex         // write buffer lock
 	heapindex      atomic.Int32       // index of this connection in timer heap
@@ -125,6 +126,7 @@ func (c *Conn) closeWith(status CloseStatus, reason string, disconnect bool, der
 	c.mutex.Lock()
 
 	defer func() {
+		c.stopFlushTimerLocked()
 		if c.writebuf != nil {
 			c.writebuf.b.Reset(nil)
 			c.writebufpool.Put(c.writebuf)
@@ -202,6 +204,7 @@ func (c *Conn) closeImmediatelyWith(status CloseStatus, reason string, disconnec
 	c.mutex.Lock()
 
 	defer func() {
+		c.stopFlushTimerLocked()
 		if c.writebuf != nil {
 			c.writebuf.b.Reset(nil)
 			c.writebufpool.Put(c.writebuf)
@@ -215,12 +218,11 @@ func (c *Conn) closeImmediatelyWith(status CloseStatus, reason string, disconnec
 		}
 	}()
 
-	payload := make([]byte, len(reason)+2)
+	var payload [125]byte
+	binary.BigEndian.PutUint16(payload[:2], uint16(status))
+	n := copy(payload[2:], reason)
 
-	binary.BigEndian.PutUint16(payload, uint16(status))
-	copy(payload[2:], reason)
-
-	err := c.writeControlLocked(opClose, payload)
+	err := c.writeControlLocked(opClose, payload[:2+n])
 	if err != nil {
 		return err
 	}
@@ -256,6 +258,7 @@ func (c *Conn) Close() error {
 	c.quit(c, nil)
 
 	c.mutex.Lock()
+	c.stopFlushTimerLocked()
 	if c.writebuf != nil {
 		c.writebuf.b.Reset(nil)
 		c.writebufpool.Put(c.writebuf)
@@ -340,6 +343,7 @@ func (c *Conn) write(op opCode, size int, wcb func(buf *bufio.Writer) (int, erro
 
 	n, err := c.writeLocked(op, size, wcb)
 	if err != nil && err != ErrConnectionAlreadyClosed {
+		c.stopFlushTimerLocked()
 		if c.writebuf != nil {
 			c.writebuf.b.Reset(nil)
 			c.writebufpool.Put(c.writebuf)
@@ -370,7 +374,10 @@ func (c *Conn) writeLocked(op opCode, size int, wcb func(buf *bufio.Writer) (int
 		c.writebuf.b.Reset(c.Conn)
 	}
 
-	c.armWriteDeadline()
+	// only arm write deadline when this write will flush to the underlying conn
+	if c.writebuf.b.Available() < size+maxHeaderSize {
+		c.armWriteDeadline()
+	}
 
 	// write the ws header and data to the buffer
 	err := c.writebuf.c.WriteHeader(c.writebuf.b, header{
@@ -389,6 +396,7 @@ func (c *Conn) writeLocked(op opCode, size int, wcb func(buf *bufio.Writer) (int
 
 	// if this buffer has been flushed, then return the buffer to the pool
 	if c.writebuf.b.Buffered() < 1 {
+		c.stopFlushTimerLocked()
 		// return the buffer and remove it from this connection
 		c.writebuf.b.Reset(nil)
 		c.writebufpool.Put(c.writebuf)
@@ -401,10 +409,22 @@ func (c *Conn) writeLocked(op opCode, size int, wcb func(buf *bufio.Writer) (int
 	if !c.scheduled {
 		c.scheduled = true
 
-		time.AfterFunc(c.flush, c.flushScheduled)
+		if c.flushTimer == nil {
+			c.flushTimer = time.AfterFunc(c.flush, c.flushScheduled)
+		} else {
+			c.flushTimer.Reset(c.flush)
+		}
 	}
 
 	return size, nil
+}
+
+func (c *Conn) stopFlushTimerLocked() {
+	if c.scheduled && c.flushTimer != nil {
+		if c.flushTimer.Stop() {
+			c.scheduled = false
+		}
+	}
 }
 
 func (c *Conn) armWriteDeadline() {
@@ -468,13 +488,20 @@ func (c *Conn) writeControlLocked(op opCode, payload []byte) error {
 		return c.writebuf.b.Flush()
 	}
 
-	hd, err := newWriteCodec().BuildHeader(h)
+	var frame [maxHeaderSize + 125]byte
+	hn, err := encodeHeader(frame[:], h)
 	if err != nil {
 		return err
 	}
 
+	if len(payload) <= 125 {
+		n := copy(frame[hn:], payload)
+		_, err = c.Conn.Write(frame[:hn+n])
+		return err
+	}
+
 	b := net.Buffers{
-		hd,
+		frame[:hn],
 		payload,
 	}
 
