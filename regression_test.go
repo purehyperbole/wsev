@@ -936,7 +936,7 @@ func TestOversizedMessageBufferCapacityNotRetained(t *testing.T) {
 
 	rb := s.rbuffers.Get().(*rbuf)
 	defer s.rbuffers.Put(rb)
-	RequireTrue(t, rb.m.Cap() <= rb.maxCap)
+	RequireTrue(t, cap(rb.m) <= rb.maxCap)
 }
 
 func TestClosingHandshakeCompletesCleanly(t *testing.T) {
