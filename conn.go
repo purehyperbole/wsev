@@ -46,11 +46,15 @@ type wbuf struct {
 }
 
 // A wrapped net.Conn with on demand buffers that implements the net.Conn interface
+type connValue struct {
+	v any
+}
+
 type Conn struct {
 	net.Conn
 	fd             int                // file descriptor
 	raw            syscall.RawConn    // raw conn guarding fd lifetime
-	value          any                // user defined value
+	value          atomic.Value       // user defined value
 	readbufpool    *sync.Pool         // read buffer pool
 	writebufpool   *sync.Pool         // write buffer pool
 	readbuf        *rbuf              // acquired read buffer
@@ -279,12 +283,15 @@ func (c *Conn) shutdownSocket() error {
 
 // Get gets a user specified value
 func (c *Conn) Get() any {
-	return c.value
+	if v := c.value.Load(); v != nil {
+		return v.(connValue).v
+	}
+	return nil
 }
 
 // Set sets a user specified value
 func (c *Conn) Set(value any) {
-	c.value = value
+	c.value.Store(connValue{v: value})
 }
 
 func (c *Conn) buffer() error {

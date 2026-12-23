@@ -1058,3 +1058,88 @@ func TestCloseReasonTruncatedToControlLimit(t *testing.T) {
 	RequireNil(t, err)
 	RequireTrue(t, utf8.Valid(payload[2:]))
 }
+
+func TestServerLifecycleAndOptionsValidation(t *testing.T) {
+	// Close before Serve must not panic.
+	s := New(nil, WithListeners(1))
+	RequireNil(t, s.Close())
+
+	// Invalid options return errors from Serve instead of panicking later.
+	RequireNotNil(t, New(nil, WithListeners(0)).Serve(0))
+	RequireNotNil(t, New(nil, WithListeners(1), WithEpollEventSize(0)).Serve(0))
+	RequireNotNil(t, New(nil, WithListeners(1), WithReadBufferSize(123)).Serve(0))
+
+	// Close wakes a listener with a long epollWaitDuration immediately.
+	s = New(nil, WithListeners(1), WithEpollWaitDuration(10*time.Second))
+	port, _ := nexttestport()
+	RequireNil(t, s.Serve(port))
+
+	start := time.Now()
+	RequireNil(t, s.Close())
+	RequireTrue(t, time.Since(start) < time.Second)
+
+	// Calling Close a second time is safe.
+	RequireNil(t, s.Close())
+}
+
+func TestHandshakeOriginAndVersionHeader(t *testing.T) {
+	s := New(
+		&Handler{},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+		WithCheckOrigin(func(r *http.Request) bool {
+			return r.Header.Get("Origin") == "https://allowed.example"
+		}),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	// Allowed cross-origin passes.
+	c1, err := net.Dial("tcp", address)
+	RequireNil(t, err)
+	defer c1.Close()
+
+	fmt.Fprintf(c1, "GET / HTTP/1.1\r\nHost: %s\r\nOrigin: https://allowed.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", address, enc.EncodeToString(make([]byte, 16)))
+	c1.SetReadDeadline(time.Now().Add(time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	RequireNil(t, err)
+	RequireEqual(t, http.StatusSwitchingProtocols, resp.StatusCode)
+
+	// Unsupported version includes Sec-WebSocket-Version: 13 header per RFC 6455 §4.4.
+	c2, err := net.Dial("tcp", address)
+	RequireNil(t, err)
+	defer c2.Close()
+
+	fmt.Fprintf(c2, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: %s\r\n\r\n", address, enc.EncodeToString(make([]byte, 16)))
+	c2.SetReadDeadline(time.Now().Add(time.Second))
+	resp2, err := http.ReadResponse(bufio.NewReader(c2), nil)
+	RequireNil(t, err)
+	RequireEqual(t, http.StatusUpgradeRequired, resp2.StatusCode)
+	RequireEqual(t, "13", resp2.Header.Get("Sec-WebSocket-Version"))
+}
+
+func TestConnGetSetConcurrent(t *testing.T) {
+	c := &Conn{}
+	RequireNil(t, c.Get())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if j%3 == 0 {
+					c.Set(nil)
+				} else if j%2 == 0 {
+					c.Set(id)
+				} else {
+					c.Set("val")
+				}
+				_ = c.Get()
+			}
+		}(i)
+	}
+	wg.Wait()
+}

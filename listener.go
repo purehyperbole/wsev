@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -90,6 +91,7 @@ type listener struct {
 	readbuf       *bufio.Reader
 	readbufpool   *sync.Pool
 	writebufpool  *sync.Pool
+	checkOrigin   func(*http.Request) bool
 	timerheap     heap
 	timermu       sync.Mutex
 	retiredMu     sync.Mutex
@@ -103,12 +105,17 @@ type listener struct {
 	writebufsize  int
 	lastPurge     time.Time
 	closed        atomic.Bool
+	wg            sync.WaitGroup
 	fd            int
+	wakefd        int
 }
 
-func newListener(epollFd int, handler *Handler, eventCount int, pollWait time.Duration, readbufpool, writebufpool *sync.Pool, readDeadline, flushDeadline, writeDeadline time.Duration, writebufsize int, maxMessage int64) *listener {
+func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, checkOrigin func(*http.Request) bool, eventCount int, pollWait time.Duration, readbufpool, writebufpool *sync.Pool, readDeadline, flushDeadline, writeDeadline time.Duration, writebufsize int, maxMessage int64) *listener {
 	l := &listener{
 		fd:            epollFd,
+		wakefd:        wakeFd,
+		socket:        socket,
+		checkOrigin:   checkOrigin,
 		maxMessage:    maxMessage,
 		readDeadline:  readDeadline,
 		flushDeadline: flushDeadline,
@@ -121,7 +128,11 @@ func newListener(epollFd int, handler *Handler, eventCount int, pollWait time.Du
 		handler:       handler,
 	}
 
-	go l.handleEvents(eventCount, pollWait)
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		l.handleEvents(eventCount, pollWait)
+	}()
 
 	return l
 }
@@ -133,6 +144,10 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 
 	// wait for epoll to return some events
 	for {
+		if l.closed.Load() {
+			return
+		}
+
 		ec, err := syscall.EpollWait(l.fd, events, int(pollWait.Milliseconds()))
 		if err != nil {
 			// ignore interupted syscall
@@ -146,6 +161,10 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			return
 		}
 
+		if l.closed.Load() {
+			return
+		}
+
 		l.drainRetired()
 		l.purgeIdle()
 
@@ -156,14 +175,23 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 		now := time.Now().Unix()
 
 		for i := 0; i < ec; i++ {
-			conn, ok := l.conns.Load(int(events[i].Fd))
+			fd := int(events[i].Fd)
+			if fd == l.wakefd {
+				if l.closed.Load() {
+					return
+				}
+				var b [8]byte
+				_, _ = unix.Read(l.wakefd, b[:])
+				continue
+			}
+
+			conn, ok := l.conns.Load(fd)
 			if !ok {
 				continue
 			}
 
 			cn := conn.(*Conn)
 
-			fd := int(events[i].Fd)
 			hup := events[i].Events&unix.POLLHUP != 0
 			hasIn := events[i].Events&unix.POLLIN != 0
 
@@ -237,7 +265,7 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 
 					cn.upgrade()
 
-					err = acceptWs(cn, buf, end, l.readbuf)
+					err = acceptWs(cn, buf, end, l.readbuf, l.checkOrigin)
 					if err != nil {
 						l.disconnect(fd, cn, err)
 						break
@@ -547,6 +575,18 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 }
 
 func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
+	if fd < 0 || l.closed.Load() {
+		_ = conn.Close()
+		return
+	}
+
+	err := unix.SetNonblock(fd, true)
+	if err != nil {
+		_ = conn.Close()
+		l.error(fmt.Errorf("failed to set non-blocking socket: %w", err), false)
+		return
+	}
+
 	bc := newBufConn(
 		conn,
 		fd,
@@ -566,15 +606,16 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 
 	l.conns.Store(fd, bc)
 
-	err := unix.SetNonblock(fd, true)
-	if err != nil {
-		l.error(fmt.Errorf("failed to set non-blocking socket: %w", err), false)
-		return
-	}
-
 	err = unix.EpollCtl(l.fd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
 	if err != nil {
-		l.error(fmt.Errorf("failed to add conn fd to epoll: %w", err), false)
+		l.conns.CompareAndDelete(fd, bc)
+		l.timermu.Lock()
+		l.timerheap.delete(bc)
+		l.timermu.Unlock()
+		_ = conn.Close()
+		if !l.closed.Load() {
+			l.error(fmt.Errorf("failed to add conn fd to epoll: %w", err), false)
+		}
 		return
 	}
 }
@@ -683,9 +724,18 @@ func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
 func (l *listener) shutdown() error {
 	l.closed.Store(true)
 
-	err := l.socket.Close()
-	if err != nil {
-		return err
+	var errs []error
+
+	if l.socket != nil {
+		if err := l.socket.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+
+	if l.wakefd >= 0 {
+		var one [8]byte
+		one[0] = 1
+		_, _ = unix.Write(l.wakefd, one[:])
 	}
 
 	l.conns.Range(func(fd, conn any) bool {
@@ -693,5 +743,27 @@ func (l *listener) shutdown() error {
 		return true
 	})
 
-	return unix.Close(l.fd)
+	l.wg.Wait()
+
+	l.conns.Range(func(fd, conn any) bool {
+		l.teardown(fd.(int), conn.(*Conn), net.ErrClosed)
+		return true
+	})
+	l.drainRetired()
+
+	if l.wakefd >= 0 {
+		if err := unix.Close(l.wakefd); err != nil && !errors.Is(err, syscall.EBADF) {
+			errs = append(errs, err)
+		}
+		l.wakefd = -1
+	}
+
+	if l.fd >= 0 {
+		if err := unix.Close(l.fd); err != nil && !errors.Is(err, syscall.EBADF) {
+			errs = append(errs, err)
+		}
+		l.fd = -1
+	}
+
+	return errors.Join(errs...)
 }
