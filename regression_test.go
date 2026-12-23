@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/purehyperbole/wsev/internal/smap"
 	"golang.org/x/sys/unix"
 )
 
@@ -167,7 +166,7 @@ func TestStaleTeardownKeepsReusedFd(t *testing.T) {
 
 	l := &listener{
 		handler: &Handler{},
-		conns:   smap.New[int, *Conn](),
+		conns:   newSmap[int, *Conn](),
 	}
 	l.fd.Store(int32(epfd))
 	l.wakefd.Store(-1)
@@ -175,11 +174,11 @@ func TestStaleTeardownKeepsReusedFd(t *testing.T) {
 	stale := &Conn{}
 	current := &Conn{}
 
-	l.conns.Store(42, current)
+	l.conns.store(42, current)
 
 	RequireFalse(t, l.teardown(42, stale, nil))
 
-	v, ok := l.conns.Load(42)
+	v, ok := l.conns.load(42)
 	RequireTrue(t, ok)
 	RequireTrue(t, v == current)
 }

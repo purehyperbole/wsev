@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/purehyperbole/wsev/internal/smap"
 	"golang.org/x/sys/unix"
 )
 
@@ -97,7 +96,7 @@ type listener struct {
 	timermu       sync.Mutex
 	retiredMu     sync.Mutex
 	retired       []*Conn
-	conns         *smap.Map[int, *Conn]
+	conns         *smap[int, *Conn]
 	socket        net.Listener
 	readDeadline  time.Duration
 	flushDeadline time.Duration
@@ -144,7 +143,7 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 		readbuf:       bufio.NewReaderSize(nil, DefaultBufferSize),
 		codec:         newCodec(),
 		handler:       handler,
-		conns:         smap.New[int, *Conn](),
+		conns:         newSmap[int, *Conn](),
 	}
 	l.fd.Store(int32(epollFd))
 	l.wakefd.Store(int32(wakeFd))
@@ -208,7 +207,7 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 				continue
 			}
 
-			cn, ok := l.conns.Load(fd)
+			cn, ok := l.conns.load(fd)
 			if !ok {
 				continue
 			}
@@ -628,11 +627,11 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 	l.timerheap.push(now, bc)
 	l.timermu.Unlock()
 
-	l.conns.Store(fd, bc)
+	l.conns.store(fd, bc)
 
 	epfd := int(l.fd.Load())
 	if epfd < 0 {
-		smap.CompareAndDelete(l.conns, fd, bc)
+		smapCompareAndDelete(l.conns, fd, bc)
 		l.timermu.Lock()
 		l.timerheap.delete(bc)
 		l.timermu.Unlock()
@@ -642,7 +641,7 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 
 	err = unix.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
 	if err != nil {
-		smap.CompareAndDelete(l.conns, fd, bc)
+		smapCompareAndDelete(l.conns, fd, bc)
 		l.timermu.Lock()
 		l.timerheap.delete(bc)
 		l.timermu.Unlock()
@@ -722,7 +721,7 @@ func (l *listener) disconnect(fd int, conn *Conn, derr error) {
 }
 
 func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
-	if l.conns == nil || !smap.CompareAndDelete(l.conns, fd, conn) {
+	if l.conns == nil || !smapCompareAndDelete(l.conns, fd, conn) {
 		return false
 	}
 
@@ -779,7 +778,7 @@ func (l *listener) shutdown() error {
 	}
 
 	if l.conns != nil {
-		l.conns.Range(func(fd int, conn *Conn) bool {
+		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
 			l.teardown(fd, conn, net.ErrClosed)
 			return true
 		})
@@ -788,7 +787,7 @@ func (l *listener) shutdown() error {
 	l.wg.Wait()
 
 	if l.conns != nil {
-		l.conns.Range(func(fd int, conn *Conn) bool {
+		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
 			l.teardown(fd, conn, net.ErrClosed)
 			return true
 		})
