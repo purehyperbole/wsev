@@ -754,3 +754,91 @@ func TestConcurrentCloseAndReadDoesNotTouchReusedFd(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestStreamingClientDoesNotStarveOtherConnections(t *testing.T) {
+	echoch := make(chan []byte, 4)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				if bytes.Equal(msg, []byte("probe")) {
+					echoch <- append([]byte{}, msg...)
+				}
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	flooder, _ := testconn(t, address)
+	defer flooder.Close()
+
+	probe, _ := testconn(t, address)
+	defer probe.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		big := maskedFrame(opBinary, true, bytes.Repeat([]byte{'Z'}, 32*1024))
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := flooder.Write(big); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		_, err := probe.Write(maskedFrame(opBinary, true, []byte("probe")))
+		RequireNil(t, err)
+
+		got, err := timeoutValue(echoch, 2*time.Second)
+		RequireNil(t, err)
+		RequireEqual(t, []byte("probe"), *got)
+	}
+
+	close(stop)
+	flooder.Close()
+	wg.Wait()
+}
+
+func TestPollHupDoesNotDropFinalMessage(t *testing.T) {
+	msgch := make(chan []byte, 1)
+
+	s := New(
+		&Handler{
+			OnBinary: func(conn *Conn, msg []byte) {
+				msgch <- append([]byte{}, msg...)
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, _ := testconn(t, address)
+
+	payload := []byte("final-message-before-close")
+	_, err := conn.Write(maskedFrame(opBinary, true, payload))
+	RequireNil(t, err)
+	RequireNil(t, conn.Close())
+
+	got, err := timeoutValue(msgch, time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, payload, *got)
+}

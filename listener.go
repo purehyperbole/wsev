@@ -158,43 +158,75 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 
 			cn := conn.(*Conn)
 
-			if events[i].Events&unix.POLLHUP > 0 {
-				l.disconnect(int(events[i].Fd), cn, io.EOF)
+			fd := int(events[i].Fd)
+			hup := events[i].Events&unix.POLLHUP != 0
+			hasIn := events[i].Events&unix.POLLIN != 0
+
+			if hup && !hasIn {
+				l.disconnect(fd, cn, io.EOF)
 				continue
 			}
 
 			buf := cn.acquireReadBuffer()
 
-			var iters int
-
 			// buffer data from the underlying connection
 			err = cn.buffer()
 			if err != nil {
-				if !errors.Is(err, syscall.EAGAIN) {
+				if errors.Is(err, syscall.EAGAIN) {
+					if hup {
+						l.disconnect(fd, cn, io.EOF)
+					}
+				} else {
 					// there's no data left to read
-					l.disconnect(int(events[i].Fd), cn, err)
+					l.disconnect(fd, cn, err)
 				}
 				continue
 			}
 
+			const maxReads = 10
+			reads := 1
+
 			// read until there is no more data in the read buffer.
-			// limit this to a maximum amount so we don't get
+			// limit additional socket reads per epoll wakeup so we don't get
 			// dominated by a single connection
-			for !cn.closed() && (buf.b.buffered() > 0 || iters <= 10) {
+			for !cn.closed() {
+				if buf.b.buffered() == 0 {
+					if !hup || reads >= maxReads {
+						break
+					}
+
+					err = cn.buffer()
+					if err != nil {
+						if errors.Is(err, syscall.EAGAIN) {
+							l.disconnect(fd, cn, io.EOF)
+						} else {
+							l.disconnect(fd, cn, err)
+						}
+						break
+					}
+
+					reads++
+					continue
+				}
+
 				// upgrade the connection and write upgrade negotiation
 				// response directly to underlying connection
 				if !cn.upgraded() {
 					end := handshakeEnd(buf.b)
 					if end < 0 {
+						if reads >= maxReads {
+							break
+						}
+
 						err = cn.buffer()
 						if err != nil {
 							if !errors.Is(err, syscall.EAGAIN) {
-								l.disconnect(int(events[i].Fd), cn, err)
+								l.disconnect(fd, cn, err)
 							}
 							break
 						}
 
-						iters++
+						reads++
 						continue
 					}
 
@@ -202,32 +234,38 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 
 					err = acceptWs(cn, buf, end, l.readbuf)
 					if err != nil {
-						l.disconnect(int(events[i].Fd), cn, err)
+						l.disconnect(fd, cn, err)
 						break
 					}
 
 					if l.handler.OnConnect != nil {
 						l.handler.OnConnect(cn)
 					}
+
+					continue
 				}
 
 				err = l.read(events[i].Fd, cn, buf)
 				if err != nil {
 					if errors.Is(err, ErrDataNeeded) {
+						if reads >= maxReads {
+							break
+						}
+
 						err = cn.buffer()
 						if err != nil {
 							if !errors.Is(err, syscall.EAGAIN) {
 								// there's no data left to read
-								l.disconnect(int(events[i].Fd), cn, err)
+								l.disconnect(fd, cn, err)
 							}
 							break
 						}
 
-						iters++
+						reads++
 						continue
 					}
 
-					l.disconnect(int(events[i].Fd), cn, err)
+					l.disconnect(fd, cn, err)
 					break
 				}
 			}
