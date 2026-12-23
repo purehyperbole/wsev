@@ -38,6 +38,7 @@ type wbuf struct {
 type Conn struct {
 	net.Conn
 	fd             int                // file descriptor
+	raw            syscall.RawConn    // raw conn guarding fd lifetime
 	value          any                // user defined value
 	readbufpool    *sync.Pool         // read buffer pool
 	writebufpool   *sync.Pool         // write buffer pool
@@ -54,10 +55,11 @@ type Conn struct {
 	scheduled      bool               // marks for flush scheduling
 }
 
-func newBufConn(conn net.Conn, readbufpool, writebufpool *sync.Pool, flush, writeDeadline time.Duration, shutdownCallback func(*Conn, error)) *Conn {
+func newBufConn(conn net.Conn, fd int, raw syscall.RawConn, readbufpool, writebufpool *sync.Pool, flush, writeDeadline time.Duration, shutdownCallback func(*Conn, error)) *Conn {
 	c := &Conn{
 		Conn:          conn,
-		fd:            connectionFd(conn),
+		fd:            fd,
+		raw:           raw,
 		readbufpool:   readbufpool,
 		writebufpool:  writebufpool,
 		flush:         flush,
@@ -152,7 +154,7 @@ func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) err
 		// shutdown() to signal to the client the connection
 		// is being closed. conn.Close does not send a tcp FIN
 		// or FIN ACK packet. possibly a bug?)
-		return unix.Shutdown(c.fd, unix.SHUT_RDWR)
+		return c.shutdownSocket()
 	}
 
 	return nil
@@ -197,7 +199,7 @@ func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnec
 		// shutdown() to signal to the client the connection
 		// is being closed. conn.Close does not send a tcp FIN
 		// or FIN ACK packet. possibly a bug?)
-		return unix.Shutdown(c.fd, unix.SHUT_RDWR)
+		return c.shutdownSocket()
 	}
 
 	return nil
@@ -206,7 +208,32 @@ func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnec
 func (c *Conn) Close() error {
 	c.close()
 	c.quit(c, nil)
+
+	c.mutex.Lock()
+	if c.writebuf != nil {
+		c.writebuf.b.Reset(nil)
+		c.writebufpool.Put(c.writebuf)
+		c.writebuf = nil
+	}
+	c.mutex.Unlock()
+
 	return nil
+}
+
+func (c *Conn) shutdownSocket() error {
+	if c.raw == nil {
+		return unix.Shutdown(c.fd, unix.SHUT_RDWR)
+	}
+
+	var serr error
+	err := c.raw.Control(func(fd uintptr) {
+		serr = unix.Shutdown(int(fd), unix.SHUT_RDWR)
+	})
+	if err != nil {
+		return err
+	}
+
+	return serr
 }
 
 // Get gets a user specified value
@@ -232,9 +259,22 @@ func (c *Conn) buffer() error {
 	}
 
 	// read some data into our read buffer
-	n, err := syscall.Read(c.fd, buf.b.next())
-	if err != nil {
-		return err
+	var n int
+	var rerr error
+
+	if c.raw != nil {
+		err := c.raw.Control(func(fd uintptr) {
+			n, rerr = syscall.Read(int(fd), buf.b.next())
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		n, rerr = syscall.Read(c.fd, buf.b.next())
+	}
+
+	if rerr != nil {
+		return rerr
 	}
 
 	if n < 1 {

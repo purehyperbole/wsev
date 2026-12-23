@@ -262,7 +262,8 @@ func (s *Server) accept(l *listener) {
 
 		backoff = 0
 
-		l.register(connectionFd(conn), conn)
+		fd, raw := connectionRaw(conn)
+		l.register(fd, raw, conn)
 	}
 }
 
@@ -428,15 +429,15 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-func connectionFd(conn net.Conn) int {
+func connectionRaw(conn net.Conn) (int, syscall.RawConn) {
 	sc, ok := conn.(syscall.Conn)
 	if !ok {
-		return -1
+		return -1, nil
 	}
 
 	raw, err := sc.SyscallConn()
 	if err != nil {
-		return -1
+		return -1, nil
 	}
 
 	var fd int
@@ -445,10 +446,10 @@ func connectionFd(conn net.Conn) int {
 	})
 
 	if err != nil {
-		return -1
+		return -1, nil
 	}
 
-	return fd
+	return fd, raw
 }
 
 func writeHeader(conn net.Conn, status int, err error) error {

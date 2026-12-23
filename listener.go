@@ -296,7 +296,7 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 		buf.m.Reset()
 	case opClose:
 		if conn.closed() {
-			return unix.Shutdown(int(fd), unix.SHUT_RDWR)
+			return conn.shutdownSocket()
 		} else {
 			return conn.CloseWith(CloseStatusNormalClosure, "normal closure", true)
 		}
@@ -481,9 +481,11 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, error) {
 	return buf.h.OpCode, nil
 }
 
-func (l *listener) register(fd int, conn net.Conn) {
+func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 	bc := newBufConn(
 		conn,
+		fd,
+		raw,
 		l.readbufpool,
 		l.writebufpool,
 		l.flushDeadline,

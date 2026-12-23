@@ -705,3 +705,52 @@ func TestServerCloseClosesConnections(t *testing.T) {
 	defer mu.Unlock()
 	RequireFalse(t, fatal)
 }
+
+func TestConcurrentCloseAndReadDoesNotTouchReusedFd(t *testing.T) {
+	var mu sync.Mutex
+	var conns []*Conn
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				mu.Lock()
+				conns = append(conns, conn)
+				mu.Unlock()
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		conn, _ := testconn(t, address)
+		defer conn.Close()
+
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			frame := maskedFrame(opBinary, true, []byte("ping"))
+			for j := 0; j < 100; j++ {
+				if _, err := c.Write(frame); err != nil {
+					return
+				}
+			}
+		}(conn)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+
+	mu.Lock()
+	for _, c := range conns {
+		go c.Close()
+		go c.CloseWith(CloseStatusGoingAway, "bye", true)
+	}
+	mu.Unlock()
+
+	wg.Wait()
+}
