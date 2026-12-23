@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -61,6 +62,7 @@ type Conn struct {
 	heapindex      atomic.Int32       // index of this connection in timer heap
 	hasreadbuf     atomic.Bool        // tracks whether a pooled read buffer is held
 	iscontinuation int32              // marks a continuation frame
+	isclosing      int32              // marks closing handshake started
 	isclosed       int32              // marks a connection as closed
 	isupgraded     int32              // marks the connection been upgraded
 	scheduled      bool               // marks for flush scheduling
@@ -104,10 +106,16 @@ func (c *Conn) WriteText(s string) (int, error) {
 // CloseWith writes all existing buffered state and sends close frame to the connection.
 // if disconnect is specified as true, the underlying connection will be closed immediately
 func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) error {
-	// try to mark our connection as closed
-	if !c.close() {
+	return c.closeWith(status, reason, disconnect, nil)
+}
+
+func (c *Conn) closeWith(status CloseStatus, reason string, disconnect bool, derr error) error {
+	// try to mark our connection as closing
+	if !c.startClosing() {
 		return ErrConnectionAlreadyClosed
 	}
+
+	reason = truncateCloseReason(reason)
 
 	c.mutex.Lock()
 
@@ -120,7 +128,8 @@ func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) err
 		c.mutex.Unlock()
 
 		if disconnect {
-			c.quit(c, nil)
+			c.close()
+			c.quit(c, derr)
 		}
 	}()
 
@@ -174,10 +183,16 @@ func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) err
 // CloseImmediatelyWith flushes any buffered state and sends close frame to the connection immediately.
 // if disconnect is specified as true, the underlying connection will be closed immediately
 func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnect bool) error {
-	// try to mark our connection as closed
-	if !c.close() {
+	return c.closeImmediatelyWith(status, reason, disconnect, nil)
+}
+
+func (c *Conn) closeImmediatelyWith(status CloseStatus, reason string, disconnect bool, derr error) error {
+	// try to mark our connection as closing
+	if !c.startClosing() {
 		return ErrConnectionAlreadyClosed
 	}
+
+	reason = truncateCloseReason(reason)
 
 	c.mutex.Lock()
 
@@ -190,7 +205,8 @@ func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnec
 		c.mutex.Unlock()
 
 		if disconnect {
-			c.quit(c, nil)
+			c.close()
+			c.quit(c, derr)
 		}
 	}()
 
@@ -214,6 +230,20 @@ func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnec
 	}
 
 	return nil
+}
+
+func truncateCloseReason(reason string) string {
+	const maxCloseReason = 123
+	if len(reason) <= maxCloseReason {
+		return reason
+	}
+
+	n := maxCloseReason
+	for n > 0 && !utf8.RuneStart(reason[n]) {
+		n--
+	}
+
+	return reason[:n]
 }
 
 func (c *Conn) Close() error {
@@ -321,8 +351,8 @@ func (c *Conn) write(op opCode, size int, wcb func(buf *bufio.Writer) (int, erro
 }
 
 func (c *Conn) writeLocked(op opCode, size int, wcb func(buf *bufio.Writer) (int, error)) (int, error) {
-	// try to mark our connection as closed
-	if c.closed() {
+	// reject writes once closing or closed
+	if c.closing() {
 		return 0, ErrConnectionAlreadyClosed
 	}
 
@@ -488,11 +518,20 @@ func (c *Conn) resetContinuation() {
 	atomic.StoreInt32(&c.iscontinuation, 0)
 }
 
+func (c *Conn) closing() bool {
+	return atomic.LoadInt32(&c.isclosing) == 1 || c.closed()
+}
+
+func (c *Conn) startClosing() bool {
+	return atomic.CompareAndSwapInt32(&c.isclosing, 0, 1)
+}
+
 func (c *Conn) closed() bool {
 	return atomic.LoadInt32(&c.isclosed) == 1
 }
 
 func (c *Conn) close() bool {
+	atomic.StoreInt32(&c.isclosing, 1)
 	return atomic.CompareAndSwapInt32(&c.isclosed, 0, 1)
 }
 

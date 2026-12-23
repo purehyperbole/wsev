@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -934,4 +935,126 @@ func TestOversizedMessageBufferCapacityNotRetained(t *testing.T) {
 	rb := s.rbuffers.Get().(*rbuf)
 	defer s.rbuffers.Put(rb)
 	RequireTrue(t, rb.m.Cap() <= rb.maxCap)
+}
+
+func TestClosingHandshakeCompletesCleanly(t *testing.T) {
+	opench := make(chan *Conn, 1)
+	closech := make(chan error, 1)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- err
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	sc, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	// Initiate closing handshake without disconnecting yet.
+	RequireNil(t, (*sc).CloseWith(CloseStatusNormalClosure, "goodbye", false))
+
+	// Read server's Close frame.
+	got := make([]byte, 2+2+len("goodbye"))
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	RequireEqual(t, []byte{0x03, 0xe8}, got[2:4])
+
+	// Peer sends a data frame (must be ignored) followed by its Close reply.
+	_, err = conn.Write(maskedFrame(opBinary, true, []byte("ignored")))
+	RequireNil(t, err)
+	_, err = conn.Write(maskedFrame(opClose, true, []byte{0x03, 0xe8}))
+	RequireNil(t, err)
+
+	derr, err := timeoutValue(closech, time.Second)
+	RequireNil(t, err)
+	RequireNil(t, *derr)
+}
+
+func TestIdleTimeoutReportsErrorAndValidCloseCode(t *testing.T) {
+	closech := make(chan error, 1)
+
+	s := New(
+		&Handler{
+			OnDisconnect: func(conn *Conn, err error) {
+				closech <- err
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	got := make([]byte, 4)
+	conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_, err := io.ReadFull(rb, got)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), got[0])
+	// Must not send forbidden 1006 (0x03 0xee); sends 1001 Going Away (0x03 0xe9).
+	RequireEqual(t, []byte{0x03, 0xe9}, got[2:4])
+
+	derr, err := timeoutValue(closech, 2*time.Second)
+	RequireNil(t, err)
+	RequireEqual(t, ErrConnectionTimeout, *derr)
+}
+
+func TestCloseReasonTruncatedToControlLimit(t *testing.T) {
+	opench := make(chan *Conn, 1)
+
+	s := New(
+		&Handler{
+			OnConnect: func(conn *Conn) {
+				opench <- conn
+			},
+		},
+		WithListeners(1),
+		WithReadDeadline(5*time.Second),
+	)
+
+	port, address := nexttestport()
+	RequireNil(t, s.Serve(port))
+	defer s.Close()
+
+	conn, rb := testconn(t, address)
+	defer conn.Close()
+
+	sc, err := timeoutValue(opench, time.Second)
+	RequireNil(t, err)
+
+	// 50 three-byte UTF-8 runes = 150 bytes > 123 byte limit.
+	longReason := string(bytes.Repeat([]byte("€"), 50))
+	RequireNil(t, (*sc).CloseWith(CloseStatusNormalClosure, longReason, true))
+
+	hdr := make([]byte, 2)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(rb, hdr)
+	RequireNil(t, err)
+	RequireEqual(t, byte(0x88), hdr[0])
+	RequireTrue(t, hdr[1] <= 125)
+
+	payload := make([]byte, hdr[1])
+	_, err = io.ReadFull(rb, payload)
+	RequireNil(t, err)
+	RequireTrue(t, utf8.Valid(payload[2:]))
 }

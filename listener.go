@@ -55,7 +55,7 @@ var (
 	}
 	ErrInvalidPayloadEncoding error = &closeError{
 		Status:    CloseStatusInvalidFramePayloadData,
-		Reason:    "close frame reason invalid",
+		Reason:    "invalid utf8 payload",
 		immediate: true,
 	}
 	ErrInvalidControlLength error = &closeError{
@@ -303,26 +303,40 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 			return err
 		}
 
-		if conn.closed() {
-			// we've already sent a closing handshake
-			return nil
+		if conn.closing() {
+			// we've already sent a closing handshake and received an invalid frame
+			return ce
 		}
 
+		var cerr error
 		if ce.immediate {
-			return conn.CloseImmediatelyWith(ce.Status, ce.Reason, ce.shutdown)
+			cerr = conn.CloseImmediatelyWith(ce.Status, ce.Reason, ce.shutdown)
+		} else {
+			cerr = conn.CloseWith(ce.Status, ce.Reason, ce.shutdown)
+		}
+		if !ce.shutdown {
+			buf.h.reset()
+			buf.b.reset()
 		}
 
-		return conn.CloseWith(ce.Status, ce.Reason, ce.shutdown)
+		return cerr
 	}
 
-	if conn.closed() && op != opClose {
+	if conn.closing() && op != opClose {
 		// if we have a non-close frame after we have started the closing handshake, skip it
+		switch op {
+		case opText, opBinary:
+			buf.resetMessage()
+		case opPing, opPong:
+			buf.f.Reset()
+		}
 		return nil
 	}
 
 	switch op {
 	case opText:
 		if !utf8.Valid(buf.m.Bytes()) {
+			buf.resetMessage()
 			return conn.CloseWith(CloseStatusInvalidFramePayloadData, "invalid utf8 payload", false)
 		}
 
@@ -343,13 +357,16 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 		buf.resetMessage()
 	case opClose:
 		buf.f.Reset()
-		if conn.closed() {
-			return conn.shutdownSocket()
-		} else {
-			return conn.CloseWith(CloseStatusNormalClosure, "normal closure", true)
+		if conn.closing() {
+			conn.close()
+			_ = conn.shutdownSocket()
+			l.disconnect(int(fd), conn, nil)
+			return nil
 		}
+
+		return conn.CloseWith(CloseStatusNormalClosure, "normal closure", true)
 	case opPing:
-		if conn.closed() {
+		if conn.closing() {
 			return nil
 		}
 
@@ -587,8 +604,9 @@ func (l *listener) purgeIdle() {
 	l.timermu.Unlock()
 
 	for _, conn := range expired {
-		err := conn.CloseImmediatelyWith(CloseStatusAbnormalClosure, ErrConnectionTimeout.Reason, true)
+		err := conn.closeImmediatelyWith(CloseStatusGoingAway, ErrConnectionTimeout.Reason, true, ErrConnectionTimeout)
 		if err == ErrConnectionAlreadyClosed {
+			conn.close()
 			conn.quit(conn, ErrConnectionTimeout)
 		}
 	}
