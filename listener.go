@@ -103,7 +103,10 @@ type listener struct {
 	writeDeadline time.Duration
 	maxMessage    int64
 	writebufsize  int
-	lastPurge     time.Time
+	startedAt     time.Time
+	purgeInterval int64
+	activityStep  int64
+	lastPurge     int64
 	closed        atomic.Bool
 	wg            sync.WaitGroup
 	fd            int
@@ -111,6 +114,19 @@ type listener struct {
 }
 
 func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, checkOrigin func(*http.Request) bool, eventCount int, pollWait time.Duration, readbufpool, writebufpool *sync.Pool, readDeadline, flushDeadline, writeDeadline time.Duration, writebufsize int, maxMessage int64) *listener {
+	purgeInterval := time.Second
+	if readDeadline > 0 && readDeadline/2 < purgeInterval {
+		purgeInterval = readDeadline / 2
+	}
+	if purgeInterval < 10*time.Millisecond {
+		purgeInterval = 10 * time.Millisecond
+	}
+
+	activityStep := purgeInterval / 2
+	if activityStep < 10*time.Millisecond {
+		activityStep = 10 * time.Millisecond
+	}
+
 	l := &listener{
 		fd:            epollFd,
 		wakefd:        wakeFd,
@@ -121,6 +137,9 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 		flushDeadline: flushDeadline,
 		writeDeadline: writeDeadline,
 		writebufsize:  writebufsize,
+		startedAt:     time.Now(),
+		purgeInterval: purgeInterval.Nanoseconds(),
+		activityStep:  activityStep.Nanoseconds(),
 		readbufpool:   readbufpool,
 		writebufpool:  writebufpool,
 		readbuf:       bufio.NewReaderSize(nil, DefaultBufferSize),
@@ -172,7 +191,7 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			continue
 		}
 
-		now := time.Now().Unix()
+		now := l.monoNow()
 
 		for i := 0; i < ec; i++ {
 			fd := int(events[i].Fd)
@@ -309,7 +328,8 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 				cn.tryReleaseReadBuffer()
 			}
 
-			if cn.heapindex.Load() > HeapRemoved {
+			if cn.heapindex.Load() > HeapRemoved && now-cn.lastActivity >= l.activityStep {
+				cn.lastActivity = now
 				// reset the timer on the connection
 				l.timermu.Lock()
 				l.timerheap.increase(cn, now)
@@ -600,8 +620,11 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 		},
 	)
 
+	now := l.monoNow()
+	bc.lastActivity = now
+
 	l.timermu.Lock()
-	l.timerheap.push(time.Now().Unix(), bc)
+	l.timerheap.push(now, bc)
 	l.timermu.Unlock()
 
 	l.conns.Store(fd, bc)
@@ -620,22 +643,26 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 	}
 }
 
-func (l *listener) purgeIdle() {
-	current := time.Now()
+func (l *listener) monoNow() int64 {
+	return time.Since(l.startedAt).Nanoseconds()
+}
 
-	if current.Sub(l.lastPurge) < time.Second {
+func (l *listener) purgeIdle() {
+	now := l.monoNow()
+
+	if now-l.lastPurge < l.purgeInterval {
 		return
 	}
 
-	l.lastPurge = current
+	l.lastPurge = now
 
-	now := current.Add(-l.readDeadline).Unix()
+	cutoff := now - l.readDeadline.Nanoseconds()
 
 	var expired []*Conn
 
 	l.timermu.Lock()
 	for {
-		conn := l.timerheap.popIf(now)
+		conn := l.timerheap.popIf(cutoff)
 		if conn == nil {
 			break
 		}

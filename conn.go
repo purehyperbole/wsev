@@ -62,6 +62,7 @@ type Conn struct {
 	quit           func(*Conn, error) // quit callback
 	flush          time.Duration      // flush interval
 	writeDeadline  time.Duration      // write deadline
+	lastActivity   int64              // monotonic ns timestamp of last timer heap update
 	mutex          sync.Mutex         // write buffer lock
 	heapindex      atomic.Int32       // index of this connection in timer heap
 	hasreadbuf     atomic.Bool        // tracks whether a pooled read buffer is held

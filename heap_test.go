@@ -106,3 +106,35 @@ func TestHeapDeleteKeepsInvariant(t *testing.T) {
 		}
 	}
 }
+
+func TestHeapZeroesRemovedSlotsAndHandlesEqualOrSmallerKeys(t *testing.T) {
+	var h heap
+
+	c1 := &Conn{}
+	c2 := &Conn{}
+	c3 := &Conn{}
+
+	h.push(100, c1)
+	h.push(100, c2)
+	h.push(100, c3)
+
+	// Equal key update must not churn heap indices.
+	idxBefore := c1.heapindex.Load()
+	h.increase(c1, 100)
+	RequireEqual(t, idxBefore, c1.heapindex.Load())
+
+	// Decreasing a key must sift up and maintain heap invariant.
+	h.increase(c3, 50)
+	RequireEqual(t, int32(0), c3.heapindex.Load())
+
+	// Pop and delete must clear trailing pointers in backing array.
+	RequireEqual(t, c3, h.pop())
+	backing := h[:cap(h)]
+	RequireTrue(t, backing[len(h)].value == nil)
+
+	h.delete(c2)
+	RequireTrue(t, backing[len(h)].value == nil)
+
+	RequireEqual(t, c1, h.pop())
+	RequireTrue(t, backing[0].value == nil)
+}
