@@ -191,3 +191,17 @@ func BenchmarkMask(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkIsValidUTF8(b *testing.B) {
+	for _, size := range []int{64, 256, 1024, 4096, 16384} {
+		data := bytes.Repeat([]byte("a"), size)
+		b.Run(fmt.Sprintf("ASCII_%d", size), func(b *testing.B) {
+			b.SetBytes(int64(size))
+			for i := 0; i < b.N; i++ {
+				if !isValidUTF8(data) {
+					b.Fatal("unexpected")
+				}
+			}
+		})
+	}
+}
