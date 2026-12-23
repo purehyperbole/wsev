@@ -2,34 +2,32 @@ package wsev
 
 import (
 	"encoding/binary"
-	"fmt"
+	"errors"
 	"io"
 )
 
-// ------------------------------------------------------------------------------ //
-// this file is derrived from parts of the excellent library github.com/gobwas/ws //
-// with some parts that are modified to support reuse of the header buffers       //
-// ------------------------------------------------------------------------------ //
-
 var (
-	ErrHeaderLengthMSB        = fmt.Errorf("header error: the most significant bit must be 0")
-	ErrHeaderLengthUnexpected = fmt.Errorf("header error: unexpected payload length bits")
+	ErrHeaderLengthMSB        = errors.New("header error: the most significant bit must be 0")
+	ErrHeaderLengthUnexpected = errors.New("header error: unexpected payload length bits")
 )
 
 const (
 	maxHeaderSize = 14
 	minHeaderSize = 2
-	bit0          = 0x80
-	len7          = int64(125)
-	len16         = int64(^(uint16(0)))
-	len64         = int64(^(uint64(0)) >> 1)
+
+	finBit   = 0x80
+	maskBit  = 0x80
+	rsvMask  = 0x70
+	opMask   = 0x0f
+	lenMask  = 0x7f
+	len7Max  = int64(125)
+	len16Max = int64(0xffff)
+	len64Max = int64(0x7fffffffffffffff)
 )
 
-// opCode represents operation code.
+// opCode represents a WebSocket frame opcode as defined in RFC 6455 §5.2.
 type opCode byte
 
-// Operation codes defined by specification.
-// See https://tools.ietf.org/html/rfc6455#section-5.2
 const (
 	opContinuation opCode = 0x0
 	opText         opCode = 0x1
@@ -81,8 +79,7 @@ func isValidCloseStatus(code CloseStatus) bool {
 	}
 }
 
-// Header represents websocket frame header.
-// See https://tools.ietf.org/html/rfc6455#section-5.2
+// header represents a parsed or outbound RFC 6455 WebSocket frame header.
 type header struct {
 	Fin       bool
 	Rsv       byte
@@ -94,129 +91,139 @@ type header struct {
 }
 
 func (h *header) isControl() bool {
-	return h.OpCode == opClose || h.OpCode == opPing || h.OpCode == opPong
+	return h.OpCode >= opClose && h.OpCode <= opPong
 }
 
 func (h *header) isReserved() bool {
-	return h.OpCode != opContinuation && h.OpCode != opText && h.OpCode != opBinary && h.OpCode != opClose && h.OpCode != opPing && h.OpCode != opPong
+	switch h.OpCode {
+	case opContinuation, opText, opBinary, opClose, opPing, opPong:
+		return false
+	default:
+		return true
+	}
 }
 
 func (h *header) reset() {
 	*h = header{}
 }
 
-// Codec for use in reading and writing websocket frames
+// codec reads and writes RFC 6455 frame headers with a reusable scratch buffer.
 type codec struct {
-	wbts []byte
+	wbts [maxHeaderSize]byte
 }
 
 func newCodec() *codec {
-	return &codec{
-		wbts: make([]byte, maxHeaderSize),
-	}
+	return &codec{}
 }
 
 func newWriteCodec() *codec {
-	return &codec{
-		wbts: make([]byte, maxHeaderSize),
-	}
+	return &codec{}
 }
 
-// ReadHeader reads a frame header from r.
-// ported from gobwas/ws to support reuse of the allocated frame header
+// ReadHeader decodes an RFC 6455 frame header from cb into h without mutating h
+// if not enough bytes are buffered yet.
 func (c *codec) ReadHeader(h *header, cb *circbuf) error {
-	// check if there is an existing header
 	if h.remaining > 0 {
 		return nil
 	}
 
-	b, err := cb.peek(cb.buffered())
+	avail := cb.buffered()
+	if avail < minHeaderSize {
+		return ErrDataNeeded
+	}
+
+	b, err := cb.peek(avail)
 	if err != nil {
 		return err
 	}
 
-	if len(b) < 2 {
-		// If we don't have enough bytes in the buffer
-		// to read the header, wait...
-		return ErrDataNeeded
-	}
+	b0 := b[0]
+	b1 := b[1]
+	masked := b1&maskBit != 0
+	lenByte := b1 & lenMask
 
-	h.Fin = b[0]&bit0 != 0
-	h.Rsv = (b[0] & 0x70) >> 4
-	h.OpCode = opCode(b[0] & 0x0f)
-
-	var extra int
-
-	if b[1]&bit0 != 0 {
-		h.Masked = true
-		extra += 4
-	}
-
-	length := b[1] & 0x7f
-	switch {
-	case length < 126:
-		h.Length = int64(length)
-
-	case length == 126:
-		extra += 2
-
-	case length == 127:
-		extra += 8
-
-	default:
-		return ErrHeaderLengthUnexpected
-	}
-
-	if extra == 0 {
-		h.remaining = h.Length
-		return cb.advanceRead(2)
-	}
-
-	if len(b) < 2+extra {
-		// We don't have enough data buffered to read the extra header bytes
-		return ErrDataNeeded
-	}
-
-	switch {
-	case length == 126:
-		h.Length = int64(binary.BigEndian.Uint16(b[2:4]))
-		if h.Masked {
-			copy(h.Mask[:], b[4:])
+	// Fast path: 7-bit payload length (<= 125 bytes), which covers control frames
+	// and small messages in a single branch.
+	if lenByte < 126 {
+		hdrLen := 2
+		var mask [4]byte
+		if masked {
+			hdrLen = 6
+			if len(b) < 6 {
+				return ErrDataNeeded
+			}
+			mask = [4]byte{b[2], b[3], b[4], b[5]}
 		}
 
-	case length == 127:
+		h.Fin = b0&finBit != 0
+		h.Rsv = (b0 & rsvMask) >> 4
+		h.OpCode = opCode(b0 & opMask)
+		h.Masked = masked
+		h.Mask = mask
+		h.Length = int64(lenByte)
+		h.remaining = h.Length
+
+		return cb.advanceRead(hdrLen)
+	}
+
+	var (
+		length int64
+		hdrLen int
+	)
+
+	if lenByte == 126 {
+		hdrLen = 4
+		if masked {
+			hdrLen = 8
+		}
+		if len(b) < hdrLen {
+			return ErrDataNeeded
+		}
+		length = int64(binary.BigEndian.Uint16(b[2:4]))
+	} else {
+		hdrLen = 10
+		if masked {
+			hdrLen = 14
+		}
+		if len(b) < hdrLen {
+			return ErrDataNeeded
+		}
 		if b[2]&0x80 != 0 {
 			return ErrHeaderLengthMSB
 		}
-		h.Length = int64(binary.BigEndian.Uint64(b[2:10]))
-		if h.Masked {
-			copy(h.Mask[:], b[10:])
-		}
-	default:
-		if h.Masked {
-			copy(h.Mask[:], b[2:])
-		}
+		length = int64(binary.BigEndian.Uint64(b[2:10]))
 	}
 
-	h.remaining = h.Length
-	return cb.advanceRead(2 + extra)
+	h.Fin = b0&finBit != 0
+	h.Rsv = (b0 & rsvMask) >> 4
+	h.OpCode = opCode(b0 & opMask)
+	h.Masked = masked
+	if masked {
+		off := hdrLen - 4
+		h.Mask = [4]byte{b[off], b[off+1], b[off+2], b[off+3]}
+	} else {
+		h.Mask = [4]byte{}
+	}
+	h.Length = length
+	h.remaining = length
+
+	return cb.advanceRead(hdrLen)
 }
 
-// WriteHeader writes header binary representation into w.
-// ported from gobwas/ws to support reuse of the allocated frame header
+// WriteHeader encodes h and writes it to w.
 func (c *codec) WriteHeader(w io.Writer, h header) error {
-	hd, err := c.BuildHeader(h)
+	n, err := encodeHeader(c.wbts[:], h)
 	if err != nil {
 		return err
 	}
 
-	_, err = w.Write(hd)
-
+	_, err = w.Write(c.wbts[:n])
 	return err
 }
 
+// BuildHeader encodes h into the codec's internal scratch buffer and returns the slice.
 func (c *codec) BuildHeader(h header) ([]byte, error) {
-	n, err := encodeHeader(c.wbts, h)
+	n, err := encodeHeader(c.wbts[:], h)
 	if err != nil {
 		return nil, err
 	}
@@ -224,96 +231,41 @@ func (c *codec) BuildHeader(h header) ([]byte, error) {
 	return c.wbts[:n], nil
 }
 
+// encodeHeader encodes an RFC 6455 frame header into dst (len(dst) >= maxHeaderSize).
 func encodeHeader(dst []byte, h header) (int, error) {
-	// reset the first byte
-	dst[0] = 0
-
-	if h.Fin {
-		dst[0] |= bit0
-	}
-	dst[0] |= h.Rsv << 4
-	dst[0] |= byte(h.OpCode)
-
-	var n int
-	switch {
-	case h.Length <= len7:
-		dst[1] = byte(h.Length)
-		n = 2
-
-	case h.Length <= len16:
-		dst[1] = 126
-		binary.BigEndian.PutUint16(dst[2:4], uint16(h.Length))
-		n = 4
-
-	case h.Length <= len64:
-		dst[1] = 127
-		binary.BigEndian.PutUint64(dst[2:10], uint64(h.Length))
-		n = 10
-
-	default:
+	if h.Length < 0 || h.Length > len64Max {
 		return 0, ErrHeaderLengthUnexpected
 	}
 
+	b0 := (h.Rsv << 4) | byte(h.OpCode)
+	if h.Fin {
+		b0 |= finBit
+	}
+	dst[0] = b0
+
+	var n int
+	switch {
+	case h.Length <= len7Max:
+		dst[1] = byte(h.Length)
+		n = 2
+	case h.Length <= len16Max:
+		dst[1] = 126
+		binary.BigEndian.PutUint16(dst[2:4], uint16(h.Length))
+		n = 4
+	default:
+		dst[1] = 127
+		binary.BigEndian.PutUint64(dst[2:10], uint64(h.Length))
+		n = 10
+	}
+
 	if h.Masked {
-		dst[1] |= bit0
-		n += copy(dst[n:], h.Mask[:])
+		dst[1] |= maskBit
+		dst[n] = h.Mask[0]
+		dst[n+1] = h.Mask[1]
+		dst[n+2] = h.Mask[2]
+		dst[n+3] = h.Mask[3]
+		n += 4
 	}
 
 	return n, nil
 }
-
-// Cipher applies XOR cipher to the payload using mask.
-// Offset is used to cipher chunked data (e.g. in io.Reader implementations).
-//
-// To convert masked data into unmasked data, or vice versa, the following
-// algorithm is applied.  The same algorithm applies regardless of the
-// direction of the translation, e.g., the same steps are applied to
-// mask the data as to unmask the data.
-func cipher(payload []byte, mask [4]byte, offset int) {
-	n := len(payload)
-	if n < 8 {
-		for i := 0; i < n; i++ {
-			payload[i] ^= mask[(offset+i)%4]
-		}
-		return
-	}
-
-	// Calculate position in mask due to previously processed bytes number.
-	mpos := offset % 4
-	// Count number of bytes will processed one by one from the beginning of payload.
-	ln := remain[mpos]
-	// Count number of bytes will processed one by one from the end of payload.
-	// This is done to process payload by 8 bytes in each iteration of main loop.
-	rn := (n - ln) % 8
-
-	for i := 0; i < ln; i++ {
-		payload[i] ^= mask[(mpos+i)%4]
-	}
-	for i := n - rn; i < n; i++ {
-		payload[i] ^= mask[(mpos+i)%4]
-	}
-
-	// NOTE: we use here binary.LittleEndian regardless of what is real
-	// endianess on machine is. To do so, we have to use binary.LittleEndian in
-	// the masking loop below as well.
-	var (
-		m  = binary.LittleEndian.Uint32(mask[:])
-		m2 = uint64(m)<<32 | uint64(m)
-	)
-	// Skip already processed right part.
-	// Get number of uint64 parts remaining to process.
-	n = (n - ln - rn) >> 3
-	for i := 0; i < n; i++ {
-		var (
-			j     = ln + (i << 3)
-			chunk = payload[j : j+8]
-		)
-		p := binary.LittleEndian.Uint64(chunk)
-		p = p ^ m2
-		binary.LittleEndian.PutUint64(chunk, p)
-	}
-}
-
-// remain maps position in masking key [0,4) to number
-// of bytes that need to be processed manually inside Cipher().
-var remain = [4]int{0, 3, 2, 1}
