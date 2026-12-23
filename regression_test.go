@@ -166,11 +166,11 @@ func TestStaleTeardownKeepsReusedFd(t *testing.T) {
 	defer unix.Close(epfd)
 
 	l := &listener{
-		fd:      epfd,
-		wakefd:  -1,
 		handler: &Handler{},
 		conns:   smap.New[int, *Conn](),
 	}
+	l.fd.Store(int32(epfd))
+	l.wakefd.Store(-1)
 
 	stale := &Conn{}
 	current := &Conn{}

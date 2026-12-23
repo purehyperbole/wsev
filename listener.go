@@ -110,8 +110,8 @@ type listener struct {
 	lastPurge     int64
 	closed        atomic.Bool
 	wg            sync.WaitGroup
-	fd            int
-	wakefd        int
+	fd            atomic.Int32
+	wakefd        atomic.Int32
 }
 
 func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, checkOrigin func(*http.Request) bool, eventCount int, pollWait time.Duration, readbufpool, writebufpool *sync.Pool, readDeadline, flushDeadline, writeDeadline time.Duration, writebufsize int, maxMessage int64) *listener {
@@ -129,8 +129,6 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 	}
 
 	l := &listener{
-		fd:            epollFd,
-		wakefd:        wakeFd,
 		socket:        socket,
 		checkOrigin:   checkOrigin,
 		maxMessage:    maxMessage,
@@ -148,6 +146,8 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 		handler:       handler,
 		conns:         smap.New[int, *Conn](),
 	}
+	l.fd.Store(int32(epollFd))
+	l.wakefd.Store(int32(wakeFd))
 
 	l.wg.Add(1)
 	go func() {
@@ -161,6 +161,8 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 	defer l.drainRetired()
 
+	epfd := int(l.fd.Load())
+	wakefd := int(l.wakefd.Load())
 	events := make([]syscall.EpollEvent, eventCount)
 
 	// wait for epoll to return some events
@@ -169,7 +171,7 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			return
 		}
 
-		ec, err := syscall.EpollWait(l.fd, events, int(pollWait.Milliseconds()))
+		ec, err := syscall.EpollWait(epfd, events, int(pollWait.Milliseconds()))
 		if err != nil {
 			// ignore interupted syscall
 			if errors.Is(err, syscall.EINTR) {
@@ -197,12 +199,12 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 
 		for i := 0; i < ec; i++ {
 			fd := int(events[i].Fd)
-			if fd == l.wakefd {
+			if fd == wakefd {
 				if l.closed.Load() {
 					return
 				}
 				var b [8]byte
-				_, _ = unix.Read(l.wakefd, b[:])
+				_, _ = unix.Read(wakefd, b[:])
 				continue
 			}
 
@@ -628,7 +630,17 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 
 	l.conns.Store(fd, bc)
 
-	err = unix.EpollCtl(l.fd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
+	epfd := int(l.fd.Load())
+	if epfd < 0 {
+		smap.CompareAndDelete(l.conns, fd, bc)
+		l.timermu.Lock()
+		l.timerheap.delete(bc)
+		l.timermu.Unlock()
+		_ = conn.Close()
+		return
+	}
+
+	err = unix.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
 	if err != nil {
 		smap.CompareAndDelete(l.conns, fd, bc)
 		l.timermu.Lock()
@@ -714,14 +726,16 @@ func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
 		return false
 	}
 
-	err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_DEL, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
-	if err != nil {
-		if !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
-			l.error(err, false)
+	if epfd := int(l.fd.Load()); epfd >= 0 {
+		err := unix.EpollCtl(epfd, syscall.EPOLL_CTL_DEL, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
+		if err != nil {
+			if !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
+				l.error(err, false)
+			}
 		}
 	}
 
-	err = conn.Conn.Close()
+	err := conn.Conn.Close()
 	if err != nil {
 		if !errors.Is(err, net.ErrClosed) {
 			l.error(err, false)
@@ -758,10 +772,10 @@ func (l *listener) shutdown() error {
 		}
 	}
 
-	if l.wakefd >= 0 {
+	if wakefd := int(l.wakefd.Load()); wakefd >= 0 {
 		var one [8]byte
 		one[0] = 1
-		_, _ = unix.Write(l.wakefd, one[:])
+		_, _ = unix.Write(wakefd, one[:])
 	}
 
 	if l.conns != nil {
@@ -781,18 +795,16 @@ func (l *listener) shutdown() error {
 	}
 	l.drainRetired()
 
-	if l.wakefd >= 0 {
-		if err := unix.Close(l.wakefd); err != nil && !errors.Is(err, syscall.EBADF) {
+	if wakefd := int(l.wakefd.Swap(-1)); wakefd >= 0 {
+		if err := unix.Close(wakefd); err != nil && !errors.Is(err, syscall.EBADF) {
 			errs = append(errs, err)
 		}
-		l.wakefd = -1
 	}
 
-	if l.fd >= 0 {
-		if err := unix.Close(l.fd); err != nil && !errors.Is(err, syscall.EBADF) {
+	if epfd := int(l.fd.Swap(-1)); epfd >= 0 {
+		if err := unix.Close(epfd); err != nil && !errors.Is(err, syscall.EBADF) {
 			errs = append(errs, err)
 		}
-		l.fd = -1
 	}
 
 	return errors.Join(errs...)
