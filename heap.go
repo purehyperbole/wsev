@@ -9,7 +9,7 @@ type heap []entry
 
 func (h *heap) push(key int64, value *Conn) {
 	current := len(*h)
-	value.heapindex.Store(int32(current))
+	value.heapindex = int32(current)
 
 	*h = append(*h, entry{
 		key:   key,
@@ -20,7 +20,7 @@ func (h *heap) push(key int64, value *Conn) {
 }
 
 func (h *heap) delete(value *Conn) {
-	current := int(value.heapindex.Load())
+	current := int(value.heapindex)
 	if current < 0 {
 		return
 	}
@@ -36,7 +36,7 @@ func (h *heap) delete(value *Conn) {
 		h.down(current)
 	}
 
-	value.heapindex.Store(HeapRemoved)
+	value.heapindex = HeapRemoved
 }
 
 func (h *heap) up(current int) {
@@ -70,7 +70,7 @@ func (h *heap) down(current int) {
 }
 
 func (h *heap) increase(value *Conn, key int64) {
-	current := int(value.heapindex.Load())
+	current := int(value.heapindex)
 
 	if current < 0 {
 		return
@@ -99,7 +99,7 @@ func (h *heap) pop() *Conn {
 
 	if last > 0 {
 		(*h)[0] = (*h)[last]
-		(*h)[0].value.heapindex.Store(0)
+		(*h)[0].value.heapindex = 0
 	}
 
 	(*h)[last] = entry{}
@@ -109,7 +109,7 @@ func (h *heap) pop() *Conn {
 		h.down(0)
 	}
 
-	value.heapindex.Store(HeapRemoved)
+	value.heapindex = HeapRemoved
 
 	return value
 }
@@ -123,9 +123,8 @@ func (h *heap) popIf(cond int64) *Conn {
 }
 
 func (h *heap) swap(a, b int) {
-	// swap the index values on the connection
-	(*h)[a].value.heapindex.Store(int32(b))
-	(*h)[b].value.heapindex.Store(int32(a))
+	(*h)[a].value.heapindex = int32(b)
+	(*h)[b].value.heapindex = int32(a)
 
 	(*h)[a], (*h)[b] = (*h)[b], (*h)[a]
 }

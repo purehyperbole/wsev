@@ -99,7 +99,7 @@ func TestHeapDeleteKeepsInvariant(t *testing.T) {
 			}
 
 			for j := range h {
-				if int(h[j].value.heapindex.Load()) != j {
+				if int(h[j].value.heapindex) != j {
 					t.Fatalf("trial %d: stale heap index at %d", trial, j)
 				}
 			}
@@ -119,13 +119,13 @@ func TestHeapZeroesRemovedSlotsAndHandlesEqualOrSmallerKeys(t *testing.T) {
 	h.push(100, c3)
 
 	// Equal key update must not churn heap indices.
-	idxBefore := c1.heapindex.Load()
+	idxBefore := c1.heapindex
 	h.increase(c1, 100)
-	RequireEqual(t, idxBefore, c1.heapindex.Load())
+	RequireEqual(t, idxBefore, c1.heapindex)
 
 	// Decreasing a key must sift up and maintain heap invariant.
 	h.increase(c3, 50)
-	RequireEqual(t, int32(0), c3.heapindex.Load())
+	RequireEqual(t, int32(0), c3.heapindex)
 
 	// Pop and delete must clear trailing pointers in backing array.
 	RequireEqual(t, c3, h.pop())

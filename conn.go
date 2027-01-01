@@ -3,12 +3,12 @@ package wsev
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -17,6 +17,40 @@ import (
 const (
 	HeapRemoved    int32 = -1
 	HeapUnassigned int32 = -2
+)
+
+// Listener-goroutine-only flags (Conn.loopFlags).
+const (
+	loopUpgraded uint8 = 1 << iota
+	loopEpollOut
+	loopInDelayed
+	loopClosed
+	loopDisconnectOnDrain
+)
+
+// outMu-guarded outbound staging flags (Conn.outFlags).
+const (
+	outQueued uint8 = 1 << iota
+	outDeferred
+	outCloseNotified
+	outClosing
+	outClosed
+	outHardClose
+	outDisconnectAfterFlush
+	outFlushImmediate
+)
+
+// Lock-free atomic state flags (Conn.state).
+const (
+	stateHasReadBuf uint32 = 1 << iota
+	stateClosing
+	stateClosed
+	stateDisconnecting
+	stateOutFull
+)
+
+var (
+	ErrWriteBufferFull = errors.New("write buffer full")
 )
 
 // holds a reader, control frame and message buffer
@@ -59,215 +93,409 @@ func (r *rbuf) growMessage(n int) []byte {
 	return r.m[oldLen:needed]
 }
 
-// holds a write buffer and codec
-type wbuf struct {
-	b *bufio.Writer
-	c *codec
-	s [2]byte
+// outbuf holds framed outbound bytes for non-blocking socket writes.
+type outbuf struct {
+	b       []byte
+	off     int
+	initCap int
+	maxCap  int
 }
 
-// A wrapped net.Conn with on demand buffers that implements the net.Conn interface
-type connValue struct {
-	v any
+func (o *outbuf) len() int {
+	return len(o.b) - o.off
 }
 
-type Conn struct {
-	net.Conn
-	fd             int                // file descriptor
-	raw            syscall.RawConn    // raw conn guarding fd lifetime
-	rawReadFn      func(uintptr)      // cached callback for raw.Control in buffer()
-	readN          int                // bytes read by rawReadFn (listener goroutine only)
-	readErr        error              // error from rawReadFn (listener goroutine only)
-	value          atomic.Value       // user defined value
-	readbufpool    *sync.Pool         // read buffer pool
-	writebufpool   *sync.Pool         // write buffer pool
-	readbuf        *rbuf              // acquired read buffer
-	writebuf       *wbuf              // acquired write buffer
-	quit           func(*Conn, error) // quit callback
-	flush          time.Duration      // flush interval
-	writeDeadline  time.Duration      // write deadline
-	flushTimer     *time.Timer        // reusable flush timer (guarded by mutex)
-	lastActivity   int64              // monotonic ns timestamp of last timer heap update
-	mutex          sync.Mutex         // write buffer lock
-	heapindex      atomic.Int32       // index of this connection in timer heap
-	hasreadbuf     atomic.Bool        // tracks whether a pooled read buffer is held
-	iscontinuation int32              // marks a continuation frame
-	isclosing      int32              // marks closing handshake started
-	isclosed       int32              // marks a connection as closed
-	isupgraded     int32              // marks the connection been upgraded
-	xforwardedfor  string             // x-forwarded-for from request headers
-	scheduled      bool               // marks for flush scheduling
+func (o *outbuf) bytes() []byte {
+	return o.b[o.off:]
 }
 
-func newBufConn(conn net.Conn, fd int, raw syscall.RawConn, readbufpool, writebufpool *sync.Pool, flush, writeDeadline time.Duration, shutdownCallback func(*Conn, error)) *Conn {
-	c := &Conn{
-		Conn:          conn,
-		fd:            fd,
-		raw:           raw,
-		readbufpool:   readbufpool,
-		writebufpool:  writebufpool,
-		flush:         flush,
-		writeDeadline: writeDeadline,
-		quit:          shutdownCallback,
+func (o *outbuf) advance(n int) {
+	o.off += n
+	if o.off >= len(o.b) {
+		o.b = o.b[:0]
+		o.off = 0
 	}
-
-	c.heapindex.Store(HeapUnassigned)
-
-	if raw != nil {
-		c.rawReadFn = func(fd uintptr) {
-			c.readN, c.readErr = syscall.Read(int(fd), c.readbuf.b.next())
-		}
-	}
-
-	return c
 }
 
-// Write writes binary data to the connection via a buffer
-// Write can be made to time out and return an error after a fixed
-// time limit; see SetDeadline and SetWriteDeadline.
-func (c *Conn) Write(b []byte) (int, error) {
-	return c.write(opBinary, len(b), func(buf *bufio.Writer) (int, error) {
-		return buf.Write(b)
+func (o *outbuf) reset() {
+	if o.maxCap > 0 && cap(o.b) > o.maxCap {
+		o.b = make([]byte, 0, o.initCap)
+	} else {
+		o.b = o.b[:0]
+	}
+	o.off = 0
+}
+
+func (o *outbuf) ensure(n int) {
+	if cap(o.b)-len(o.b) >= n {
+		return
+	}
+	needed := len(o.b) + n
+	newCap := cap(o.b) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	next := make([]byte, len(o.b), newCap)
+	copy(next, o.b)
+	o.b = next
+}
+
+func (o *outbuf) appendFrame(op opCode, payload []byte) {
+	var hdr [maxHeaderSize]byte
+	hn, _ := encodeHeader(hdr[:], header{
+		OpCode: op,
+		Fin:    true,
+		Length: int64(len(payload)),
 	})
+	o.ensure(hn + len(payload))
+	o.b = append(o.b, hdr[:hn]...)
+	o.b = append(o.b, payload...)
 }
 
-// WriteText writes text data to the connection via a buffer
-// Write can be made to time out and return an error after a fixed
-// time limit; see SetDeadline and SetWriteDeadline.
-func (c *Conn) WriteText(s string) (int, error) {
-	return c.write(opText, len(s), func(buf *bufio.Writer) (int, error) {
-		return buf.WriteString(s)
+func (o *outbuf) appendStringFrame(op opCode, payload string) {
+	var hdr [maxHeaderSize]byte
+	hn, _ := encodeHeader(hdr[:], header{
+		OpCode: op,
+		Fin:    true,
+		Length: int64(len(payload)),
 	})
+	o.ensure(hn + len(payload))
+	o.b = append(o.b, hdr[:hn]...)
+	o.b = append(o.b, payload...)
 }
 
-// CloseWith writes all existing buffered state and sends close frame to the connection.
-// if disconnect is specified as true, the underlying connection will be closed immediately
-func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) error {
-	return c.closeWith(status, reason, disconnect, nil)
-}
-
-func (c *Conn) closeWith(status CloseStatus, reason string, disconnect bool, derr error) error {
-	// try to mark our connection as closing
-	if !c.startClosing() {
-		return ErrConnectionAlreadyClosed
-	}
-
-	reason = truncateCloseReason(reason)
-
-	c.mutex.Lock()
-
-	defer func() {
-		c.stopFlushTimerLocked()
-		if c.writebuf != nil {
-			c.writebuf.b.Reset(nil)
-			c.writebufpool.Put(c.writebuf)
-			c.writebuf = nil
-		}
-		c.mutex.Unlock()
-
-		if disconnect {
-			c.close()
-			c.quit(c, derr)
-		}
-	}()
-
-	// if we don't have a write buffer, then get one from the pool
-	if c.writebuf == nil {
-		c.writebuf = c.writebufpool.Get().(*wbuf)
-		c.writebuf.b.Reset(c.Conn)
-	}
-
-	c.armWriteDeadline()
-
-	err := c.writebuf.c.WriteHeader(c.writebuf.b, header{
+func (o *outbuf) appendCloseFrame(status CloseStatus, reason string) {
+	var hdr [maxHeaderSize]byte
+	hn, _ := encodeHeader(hdr[:], header{
 		OpCode: opClose,
 		Fin:    true,
 		Length: int64(len(reason) + 2),
 	})
-	if err != nil {
-		return err
-	}
-
-	// write directly to the underlying connection
-	binary.BigEndian.PutUint16(c.writebuf.s[:], uint16(status))
-
-	_, err = c.writebuf.b.Write(c.writebuf.s[:])
-	if err != nil {
-		return err
-	}
-
-	_, err = c.writebuf.b.WriteString(reason)
-	if err != nil {
-		return err
-	}
-
-	err = c.writebuf.b.Flush()
-	if err != nil {
-		return err
-	}
-
-	if disconnect {
-		// we call this as calling conn.Close does not actually
-		// correctly shutdown the connection. We directly call
-		// shutdown() to signal to the client the connection
-		// is being closed. conn.Close does not send a tcp FIN
-		// or FIN ACK packet. possibly a bug?)
-		return c.shutdownSocket()
-	}
-
-	return nil
+	o.ensure(hn + 2 + len(reason))
+	o.b = append(o.b, hdr[:hn]...)
+	var code [2]byte
+	binary.BigEndian.PutUint16(code[:], uint16(status))
+	o.b = append(o.b, code[:]...)
+	o.b = append(o.b, reason...)
 }
 
-// CloseImmediatelyWith flushes any buffered state and sends close frame to the connection immediately.
-// if disconnect is specified as true, the underlying connection will be closed immediately
-func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnect bool) error {
-	return c.closeImmediatelyWith(status, reason, disconnect, nil)
+func (o *outbuf) appendRaw(b []byte) {
+	o.ensure(len(b))
+	o.b = append(o.b, b...)
 }
 
-func (c *Conn) closeImmediatelyWith(status CloseStatus, reason string, disconnect bool, derr error) error {
-	// try to mark our connection as closing
-	if !c.startClosing() {
+type connValue struct {
+	v any
+}
+
+// Conn represents a WebSocket connection owned by a single listener event loop.
+// Write, WriteText, Close, CloseWith, CloseImmediatelyWith, Get, and Set are
+// safe to call concurrently from any goroutine; all socket I/O and handler
+// callbacks run exclusively on the owning listener goroutine.
+type Conn struct {
+	// Immutable after registration:
+	listener      *listener
+	remoteAddr    net.Addr
+	xforwardedfor *string
+
+	// User-defined value (concurrently safe):
+	value atomic.Value
+
+	// Listener-goroutine-only state (no locks or atomics):
+	readbuf              *rbuf
+	flushing             *outbuf
+	disconnectOnDrainErr error
+	lastActivity         int64
+	flushAt              int64
+	writeBlockedAt       int64
+
+	// Outbound staging state (guarded by outMu):
+	out      *outbuf
+	closeErr error
+	outMu    sync.Mutex
+
+	// Packed integer and bitmask fields:
+	fd              int32         // immutable socket fd
+	heapindex       int32         // listener-only idle heap index
+	writeBlockedIdx int32         // listener-only writeBlocked slice index
+	state           atomic.Uint32 // lock-free atomic flags (state*)
+	loopFlags       uint8         // listener-only flags (loop*)
+	continuation    opCode        // listener-only fragmented opcode
+	outFlags        uint8         // outMu-guarded flags (out*)
+}
+
+func newConn(fd int, l *listener, remoteAddr net.Addr) *Conn {
+	return &Conn{
+		listener:        l,
+		remoteAddr:      remoteAddr,
+		fd:              int32(fd),
+		heapindex:       HeapUnassigned,
+		writeBlockedIdx: -1,
+	}
+}
+
+// ListenerID returns the index of the listener goroutine that owns this connection.
+func (c *Conn) ListenerID() int {
+	if c.listener == nil {
+		return -1
+	}
+	return c.listener.id
+}
+
+// LocalAddr returns the local network address of the connection.
+func (c *Conn) LocalAddr() net.Addr {
+	if c.listener == nil {
+		return nil
+	}
+	return c.listener.localAddr
+}
+
+// RemoteAddr returns the remote network address of the connection.
+func (c *Conn) RemoteAddr() net.Addr {
+	return c.remoteAddr
+}
+
+// Write queues a binary WebSocket frame to be flushed by the owning listener.
+func (c *Conn) Write(b []byte) (int, error) {
+	if c.state.Load()&stateClosing != 0 {
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	c.outMu.Lock()
+	if c.outFlags&(outClosing|outClosed) != 0 {
+		c.outMu.Unlock()
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	maxPending := c.maxPending()
+	frameLen := frameEncodedSize(len(b))
+	if c.out != nil && c.out.len() > 0 && maxPending > 0 && c.out.len()+frameLen > maxPending {
+		c.overflowLocked()
+		return 0, ErrWriteBufferFull
+	}
+
+	if c.out == nil {
+		c.out = c.acquireOutBuf()
+	}
+	c.out.appendFrame(opBinary, b)
+	if c.out.len() >= c.writeBufSize() && c.state.Load()&stateOutFull == 0 {
+		c.state.Or(stateOutFull)
+	}
+	needNotify := c.markNotifyLocked()
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+
+	return len(b), nil
+}
+
+// WriteText queues a text WebSocket frame to be flushed by the owning listener.
+func (c *Conn) WriteText(s string) (int, error) {
+	if c.state.Load()&stateClosing != 0 {
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	c.outMu.Lock()
+	if c.outFlags&(outClosing|outClosed) != 0 {
+		c.outMu.Unlock()
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	maxPending := c.maxPending()
+	frameLen := frameEncodedSize(len(s))
+	if c.out != nil && c.out.len() > 0 && maxPending > 0 && c.out.len()+frameLen > maxPending {
+		c.overflowLocked()
+		return 0, ErrWriteBufferFull
+	}
+
+	if c.out == nil {
+		c.out = c.acquireOutBuf()
+	}
+	c.out.appendStringFrame(opText, s)
+	if c.out.len() >= c.writeBufSize() && c.state.Load()&stateOutFull == 0 {
+		c.state.Or(stateOutFull)
+	}
+	needNotify := c.markNotifyLocked()
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+
+	return len(s), nil
+}
+
+// writeRaw queues raw bytes directly onto the connection without WebSocket framing.
+func (c *Conn) writeRaw(b []byte) (int, error) {
+	if c.state.Load()&stateClosed != 0 {
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	c.outMu.Lock()
+	if c.outFlags&outClosed != 0 {
+		c.outMu.Unlock()
+		return 0, ErrConnectionAlreadyClosed
+	}
+
+	if c.out == nil {
+		c.out = c.acquireOutBuf()
+	}
+	c.out.appendRaw(b)
+	c.outFlags |= outFlushImmediate
+	needNotify := c.outFlags&outQueued == 0
+	c.outFlags |= outQueued
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+
+	return len(b), nil
+}
+
+// writeControl queues a WebSocket control frame (such as Pong) to be flushed immediately.
+func (c *Conn) writeControl(op opCode, payload []byte) error {
+	c.outMu.Lock()
+	if c.outFlags&(outClosing|outClosed) != 0 {
+		c.outMu.Unlock()
 		return ErrConnectionAlreadyClosed
 	}
 
-	reason = truncateCloseReason(reason)
-
-	c.mutex.Lock()
-
-	defer func() {
-		c.stopFlushTimerLocked()
-		if c.writebuf != nil {
-			c.writebuf.b.Reset(nil)
-			c.writebufpool.Put(c.writebuf)
-			c.writebuf = nil
-		}
-		c.mutex.Unlock()
-
-		if disconnect {
-			c.close()
-			c.quit(c, derr)
-		}
-	}()
-
-	var payload [125]byte
-	binary.BigEndian.PutUint16(payload[:2], uint16(status))
-	n := copy(payload[2:], reason)
-
-	err := c.writeControlLocked(opClose, payload[:2+n])
-	if err != nil {
-		return err
+	if c.out == nil {
+		c.out = c.acquireOutBuf()
 	}
+	c.out.appendFrame(op, payload)
+	c.outFlags |= outFlushImmediate
+	needNotify := c.outFlags&outQueued == 0
+	c.outFlags |= outQueued
+	c.outMu.Unlock()
 
-	if disconnect {
-		// we call this as calling conn.Close does not actually
-		// correctly shutdown the connection. We directly call
-		// shutdown() to signal to the client the connection
-		// is being closed. conn.Close does not send a tcp FIN
-		// or FIN ACK packet. possibly a bug?)
-		return c.shutdownSocket()
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
 	}
 
 	return nil
+}
+
+// CloseWith writes all existing buffered state and sends a close frame to the connection.
+// If disconnect is true, the underlying socket will be shut down and disconnected once
+// the close frame is flushed.
+func (c *Conn) CloseWith(status CloseStatus, reason string, disconnect bool) error {
+	return c.closeWith(status, reason, disconnect, nil)
+}
+
+// CloseImmediatelyWith flushes any buffered state and sends a close frame immediately.
+// If disconnect is true, the underlying socket will be shut down and disconnected once
+// the close frame is flushed.
+func (c *Conn) CloseImmediatelyWith(status CloseStatus, reason string, disconnect bool) error {
+	return c.closeWith(status, reason, disconnect, nil)
+}
+
+func (c *Conn) closeWith(status CloseStatus, reason string, disconnect bool, derr error) error {
+	reason = truncateCloseReason(reason)
+
+	c.outMu.Lock()
+	if c.outFlags&(outClosing|outClosed) != 0 {
+		c.outMu.Unlock()
+		return ErrConnectionAlreadyClosed
+	}
+
+	c.outFlags |= outClosing | outFlushImmediate
+	if c.out == nil {
+		c.out = c.acquireOutBuf()
+	}
+	c.out.appendCloseFrame(status, reason)
+
+	var stateBits uint32 = stateClosing
+	if disconnect {
+		c.outFlags |= outDisconnectAfterFlush
+		c.closeErr = derr
+		stateBits |= stateDisconnecting
+	}
+	c.state.Or(stateBits)
+
+	needNotify := c.outFlags&outQueued == 0
+	c.outFlags |= outQueued
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+
+	return nil
+}
+
+// Close immediately schedules teardown of the connection on its owning listener,
+// discarding any unsent buffered data.
+func (c *Conn) Close() error {
+	c.outMu.Lock()
+	if c.outFlags&outClosed != 0 {
+		c.outMu.Unlock()
+		return nil
+	}
+
+	needNotify := c.outFlags&outCloseNotified == 0
+	c.outFlags |= outClosing | outClosed | outHardClose | outCloseNotified | outQueued
+	c.state.Or(stateClosing | stateClosed | stateDisconnecting)
+	c.discardOutLocked()
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+
+	return nil
+}
+
+func (c *Conn) overflowLocked() {
+	needNotify := c.outFlags&outCloseNotified == 0
+	c.outFlags |= outClosing | outClosed | outHardClose | outCloseNotified | outQueued
+	c.closeErr = ErrWriteBufferFull
+	c.state.Or(stateClosing | stateClosed | stateDisconnecting)
+	c.discardOutLocked()
+	c.outMu.Unlock()
+
+	if needNotify && c.listener != nil {
+		c.listener.notifyWrite(c)
+	}
+}
+
+func (c *Conn) markNotifyLocked() bool {
+	if c.outFlags&outQueued != 0 {
+		return false
+	}
+	if c.outFlags&outDeferred != 0 && c.out != nil && c.out.len() < c.writeBufSize() {
+		return false
+	}
+	c.outFlags |= outQueued
+	return true
+}
+
+func (c *Conn) writeBufSize() int {
+	if c.listener != nil {
+		return c.listener.writebufsize
+	}
+	return DefaultBufferSize
+}
+
+func (c *Conn) maxPending() int {
+	if c.listener != nil {
+		return c.listener.maxPending
+	}
+	return 0
+}
+
+func frameEncodedSize(payloadLen int) int {
+	switch {
+	case payloadLen <= int(len7Max):
+		return 2 + payloadLen
+	case payloadLen <= int(len16Max):
+		return 4 + payloadLen
+	default:
+		return 10 + payloadLen
+	}
 }
 
 func truncateCloseReason(reason string) string {
@@ -284,39 +512,7 @@ func truncateCloseReason(reason string) string {
 	return reason[:n]
 }
 
-func (c *Conn) Close() error {
-	c.close()
-	c.quit(c, nil)
-
-	c.mutex.Lock()
-	c.stopFlushTimerLocked()
-	if c.writebuf != nil {
-		c.writebuf.b.Reset(nil)
-		c.writebufpool.Put(c.writebuf)
-		c.writebuf = nil
-	}
-	c.mutex.Unlock()
-
-	return nil
-}
-
-func (c *Conn) shutdownSocket() error {
-	if c.raw == nil {
-		return unix.Shutdown(c.fd, unix.SHUT_RDWR)
-	}
-
-	var serr error
-	err := c.raw.Control(func(fd uintptr) {
-		serr = unix.Shutdown(int(fd), unix.SHUT_RDWR)
-	})
-	if err != nil {
-		return err
-	}
-
-	return serr
-}
-
-// Get gets a user specified value
+// Get gets a user specified value.
 func (c *Conn) Get() any {
 	if v := c.value.Load(); v != nil {
 		return v.(connValue).v
@@ -324,230 +520,84 @@ func (c *Conn) Get() any {
 	return nil
 }
 
-// Set sets a user specified value
+// Set sets a user specified value.
 func (c *Conn) Set(value any) {
 	c.value.Store(connValue{v: value})
 }
 
 // XForwardedFor returns the value for X-Forwarded-For from the initial requests header
 func (c *Conn) XForwardedFor() string {
-	return c.xforwardedfor
+	if c.xforwardedfor == nil {
+		return ""
+	}
+	return *c.xforwardedfor
 }
 
+// buffer performs a single non-blocking read from the connection fd into the circular read buffer.
+// Called exclusively on the owning listener goroutine.
 func (c *Conn) buffer() error {
-	if c.closed() {
+	if c.loopFlags&loopClosed != 0 {
 		return ErrConnectionAlreadyClosed
 	}
 
 	buf := c.acquireReadBuffer()
 
-	// check our buffer isnt full
 	if buf.b.full() {
 		return bufio.ErrBufferFull
 	}
 
-	// read some data into our read buffer
-	var n int
-	var rerr error
-
-	if c.raw != nil {
-		if err := c.raw.Control(c.rawReadFn); err != nil {
-			return err
-		}
-		n, rerr = c.readN, c.readErr
-	} else {
-		n, rerr = syscall.Read(c.fd, buf.b.next())
-	}
-
-	if rerr != nil {
-		return rerr
-	}
-
-	if n < 1 {
-		return io.EOF
-	}
-
-	// advance our buffers write position
-	// by the number of bytes we've just read
-	return buf.b.advanceWrite(n)
-}
-
-func (c *Conn) write(op opCode, size int, wcb func(buf *bufio.Writer) (int, error)) (int, error) {
-	c.mutex.Lock()
-
-	n, err := c.writeLocked(op, size, wcb)
-	if err != nil && err != ErrConnectionAlreadyClosed {
-		c.stopFlushTimerLocked()
-		if c.writebuf != nil {
-			c.writebuf.b.Reset(nil)
-			c.writebufpool.Put(c.writebuf)
-			c.writebuf = nil
-		}
-
-		c.close()
-		c.mutex.Unlock()
-		c.quit(c, err)
-
-		return n, err
-	}
-
-	c.mutex.Unlock()
-
-	return n, err
-}
-
-func (c *Conn) writeLocked(op opCode, size int, wcb func(buf *bufio.Writer) (int, error)) (int, error) {
-	// reject writes once closing or closed
-	if c.closing() {
-		return 0, ErrConnectionAlreadyClosed
-	}
-
-	// if we don't have a write buffer, then get one from the pool
-	if c.writebuf == nil {
-		c.writebuf = c.writebufpool.Get().(*wbuf)
-		c.writebuf.b.Reset(c.Conn)
-	}
-
-	// only arm write deadline when this write will flush to the underlying conn
-	if c.writebuf.b.Available() < size+maxHeaderSize {
-		c.armWriteDeadline()
-	}
-
-	// write the ws header and data to the buffer
-	err := c.writebuf.c.WriteHeader(c.writebuf.b, header{
-		OpCode: op,
-		Fin:    true,
-		Length: int64(size),
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	n, err := wcb(c.writebuf.b)
-	if err != nil {
-		return n, err
-	}
-
-	// if this buffer has been flushed, then return the buffer to the pool
-	if c.writebuf.b.Buffered() < 1 {
-		c.stopFlushTimerLocked()
-		// return the buffer and remove it from this connection
-		c.writebuf.b.Reset(nil)
-		c.writebufpool.Put(c.writebuf)
-		c.writebuf = nil
-
-		return int(n), err
-	}
-
-	// schedule our buffer to be flushed if it is not already
-	if !c.scheduled {
-		c.scheduled = true
-
-		if c.flushTimer == nil {
-			c.flushTimer = time.AfterFunc(c.flush, c.flushScheduled)
-		} else {
-			c.flushTimer.Reset(c.flush)
-		}
-	}
-
-	return size, nil
-}
-
-func (c *Conn) stopFlushTimerLocked() {
-	if c.scheduled && c.flushTimer != nil {
-		if c.flushTimer.Stop() {
-			c.scheduled = false
-		}
-	}
-}
-
-func (c *Conn) armWriteDeadline() {
-	if c.writeDeadline > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.writeDeadline))
-	}
-}
-
-func (c *Conn) flushScheduled() {
-	c.mutex.Lock()
-
-	var err error
-
-	if c.writebuf != nil {
-		if c.writebuf.b.Buffered() > 0 {
-			c.armWriteDeadline()
-			err = c.writebuf.b.Flush()
-		}
-
-		c.writebuf.b.Reset(nil)
-		c.writebufpool.Put(c.writebuf)
-		c.writebuf = nil
-	}
-
-	c.scheduled = false
-	c.mutex.Unlock()
-
-	if err != nil {
-		c.close()
-		c.quit(c, err)
-	}
-}
-
-func (c *Conn) writeControl(op opCode, payload []byte) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	return c.writeControlLocked(op, payload)
-}
-
-func (c *Conn) writeControlLocked(op opCode, payload []byte) error {
-	c.armWriteDeadline()
-
-	h := header{
-		OpCode: op,
-		Fin:    true,
-		Length: int64(len(payload)),
-	}
-
-	if c.writebuf != nil && c.writebuf.b.Buffered() > 0 {
-		err := c.writebuf.c.WriteHeader(c.writebuf.b, h)
+	for {
+		n, err := unix.Read(int(c.fd), buf.b.next())
 		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
 			return err
 		}
 
-		_, err = c.writebuf.b.Write(payload)
+		if n < 1 {
+			return io.EOF
+		}
+
+		return buf.b.advanceWrite(n)
+	}
+}
+
+// writeHandshake attempts an immediate non-blocking write of an HTTP upgrade response.
+// If the kernel send buffer accepts a partial write on an accepted upgrade, the
+// remainder is queued in c.flushing so it is sent before any WebSocket frames.
+// Called exclusively on the owning listener goroutine.
+func (c *Conn) writeHandshake(resp []byte, keepRemainder bool) error {
+	for len(resp) > 0 {
+		n, err := unix.Write(int(c.fd), resp)
+		if n > 0 {
+			resp = resp[n:]
+		}
 		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				if !keepRemainder {
+					return nil
+				}
+				if c.flushing == nil {
+					c.flushing = c.acquireOutBuf()
+				}
+				c.flushing.appendRaw(resp)
+				return nil
+			}
 			return err
 		}
-
-		return c.writebuf.b.Flush()
 	}
 
-	var frame [maxHeaderSize + 125]byte
-	hn, err := encodeHeader(frame[:], h)
-	if err != nil {
-		return err
-	}
-
-	if len(payload) <= 125 {
-		n := copy(frame[hn:], payload)
-		_, err = c.Conn.Write(frame[:hn+n])
-		return err
-	}
-
-	b := net.Buffers{
-		frame[:hn],
-		payload,
-	}
-
-	_, err = b.WriteTo(c.Conn)
-
-	return err
+	return nil
 }
 
 func (c *Conn) acquireReadBuffer() *rbuf {
 	if c.readbuf == nil {
-		c.readbuf = c.readbufpool.Get().(*rbuf)
-		c.hasreadbuf.Store(true)
+		c.readbuf = c.listener.readbufpool.Get().(*rbuf)
+		c.state.Or(stateHasReadBuf)
 	}
 
 	return c.readbuf
@@ -562,9 +612,9 @@ func (c *Conn) releaseReadBuffer() {
 	c.readbuf.b.reset()
 	c.readbuf.resetControl()
 	c.readbuf.resetMessage()
-	c.readbufpool.Put(c.readbuf)
+	c.listener.readbufpool.Put(c.readbuf)
 	c.readbuf = nil
-	c.hasreadbuf.Store(false)
+	c.state.And(^stateHasReadBuf)
 }
 
 func (c *Conn) tryReleaseReadBuffer() {
@@ -575,39 +625,60 @@ func (c *Conn) tryReleaseReadBuffer() {
 	c.releaseReadBuffer()
 }
 
-func (c *Conn) continuation() opCode {
-	return opCode(atomic.LoadInt32(&c.iscontinuation))
+func (c *Conn) hasReadBuf() bool {
+	return c.state.Load()&stateHasReadBuf != 0
 }
 
-func (c *Conn) setContinuation(opCode opCode) bool {
-	return atomic.CompareAndSwapInt32(&c.iscontinuation, 0, int32(opCode))
+func (c *Conn) acquireOutBuf() *outbuf {
+	if c.listener != nil && c.listener.writebufpool != nil {
+		return c.listener.writebufpool.Get().(*outbuf)
+	}
+	return &outbuf{b: make([]byte, 0, DefaultBufferSize)}
 }
 
-func (c *Conn) resetContinuation() {
-	atomic.StoreInt32(&c.iscontinuation, 0)
+func (c *Conn) releaseOutBuf(o *outbuf) {
+	if o == nil {
+		return
+	}
+	o.reset()
+	if c.listener != nil && c.listener.writebufpool != nil {
+		c.listener.writebufpool.Put(o)
+	}
+}
+
+func (c *Conn) discardOutLocked() {
+	if c.out != nil {
+		c.releaseOutBuf(c.out)
+		c.out = nil
+	}
+	if c.state.Load()&stateOutFull != 0 {
+		c.state.And(^stateOutFull)
+	}
+}
+
+func (c *Conn) markClosedOnLoop() {
+	c.loopFlags |= loopClosed
+
+	c.outMu.Lock()
+	c.outFlags = (c.outFlags | outClosing | outClosed) &^ (outQueued | outDeferred)
+	c.state.Or(stateClosing | stateClosed | stateDisconnecting)
+	c.discardOutLocked()
+	c.outMu.Unlock()
+
+	if c.flushing != nil {
+		c.releaseOutBuf(c.flushing)
+		c.flushing = nil
+	}
 }
 
 func (c *Conn) closing() bool {
-	return atomic.LoadInt32(&c.isclosing) == 1 || c.closed()
-}
-
-func (c *Conn) startClosing() bool {
-	return atomic.CompareAndSwapInt32(&c.isclosing, 0, 1)
+	return c.state.Load()&stateClosing != 0
 }
 
 func (c *Conn) closed() bool {
-	return atomic.LoadInt32(&c.isclosed) == 1
+	return c.state.Load()&stateClosed != 0
 }
 
-func (c *Conn) close() bool {
-	atomic.StoreInt32(&c.isclosing, 1)
-	return atomic.CompareAndSwapInt32(&c.isclosed, 0, 1)
-}
-
-func (c *Conn) upgrade() bool {
-	return atomic.CompareAndSwapInt32(&c.isupgraded, 0, 1)
-}
-
-func (c *Conn) upgraded() bool {
-	return atomic.LoadInt32(&c.isupgraded) == 1
+func (c *Conn) disconnecting() bool {
+	return c.state.Load()&stateDisconnecting != 0
 }

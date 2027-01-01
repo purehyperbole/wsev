@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -37,7 +38,6 @@ var (
 	ErrInvalidRSVBits error = &closeError{
 		Status: CloseStatusProtocolError,
 		Reason: "non-zero rsv bits not supported",
-		// immediate: true,
 	}
 	ErrUnmaskedFrame error = &closeError{
 		Status: CloseStatusProtocolError,
@@ -46,7 +46,6 @@ var (
 	ErrInvalidOpCode error = &closeError{
 		Status: CloseStatusProtocolError,
 		Reason: "invalid or reserved op code",
-		// immediate: true,
 	}
 	ErrInvalidContinuation error = &closeError{
 		Status: CloseStatusProtocolError,
@@ -83,35 +82,66 @@ var (
 	}
 )
 
+type delayedFlush struct {
+	conn    *Conn
+	flushAt int64
+}
+
 type listener struct {
+	id            int
 	handler       *Handler
 	codec         *codec
 	readbuf       *bufio.Reader
 	readbufpool   *sync.Pool
 	writebufpool  *sync.Pool
 	checkOrigin   func(*http.Request) bool
-	timerheap     heap
-	timermu       sync.Mutex
-	retiredMu     sync.Mutex
-	retired       []*Conn
-	conns         *smap[int, *Conn]
-	socket        net.Listener
+	localAddr     net.Addr
+	acceptFn      func() (int, unix.Sockaddr, error)
 	readDeadline  time.Duration
 	flushDeadline time.Duration
 	writeDeadline time.Duration
 	maxMessage    int64
 	writebufsize  int
+	maxPending    int
 	startedAt     time.Time
 	purgeInterval int64
 	activityStep  int64
 	lastPurge     int64
+
+	// Single-goroutine owned state (handleEvents only):
+	fd           int
+	listenFd     int
+	wakeFd       int
+	conns        map[int]*Conn
+	timerheap    heap
+	writeBlocked []*Conn
+	delayed      []delayedFlush
+	delayedHead  int
+	pendingDrain []*Conn
+
+	// Cross-goroutine wakeup/write queue (the only shared state):
+	inboxMu       sync.Mutex
+	pendingWrites []*Conn
+	polling       atomic.Bool
+	woken         atomic.Bool
 	closed        atomic.Bool
 	wg            sync.WaitGroup
-	fd            atomic.Int32
-	wakefd        atomic.Int32
+	shutdownErr   error
 }
 
-func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, checkOrigin func(*http.Request) bool, eventCount int, pollWait time.Duration, readbufpool, writebufpool *sync.Pool, readDeadline, flushDeadline, writeDeadline time.Duration, writebufsize int, maxMessage int64) *listener {
+func newListener(
+	id int,
+	epollFd, listenFd, wakeFd int,
+	localAddr net.Addr,
+	handler *Handler,
+	checkOrigin func(*http.Request) bool,
+	eventCount int,
+	pollWait time.Duration,
+	readbufpool, writebufpool *sync.Pool,
+	readDeadline, flushDeadline, writeDeadline time.Duration,
+	writebufsize int,
+	maxMessage int64,
+) *listener {
 	purgeInterval := time.Second
 	if readDeadline > 0 && readDeadline/2 < purgeInterval {
 		purgeInterval = readDeadline / 2
@@ -125,14 +155,24 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 		activityStep = 10 * time.Millisecond
 	}
 
+	maxPending := writebufsize * 16
+	if maxPending < 1<<20 {
+		maxPending = 1 << 20
+	}
+
 	l := &listener{
-		socket:        socket,
+		id:            id,
+		fd:            epollFd,
+		listenFd:      listenFd,
+		wakeFd:        wakeFd,
+		localAddr:     localAddr,
 		checkOrigin:   checkOrigin,
 		maxMessage:    maxMessage,
 		readDeadline:  readDeadline,
 		flushDeadline: flushDeadline,
 		writeDeadline: writeDeadline,
 		writebufsize:  writebufsize,
+		maxPending:    maxPending,
 		startedAt:     time.Now(),
 		purgeInterval: purgeInterval.Nanoseconds(),
 		activityStep:  activityStep.Nanoseconds(),
@@ -141,10 +181,12 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 		readbuf:       bufio.NewReaderSize(nil, DefaultBufferSize),
 		codec:         newCodec(),
 		handler:       handler,
-		conns:         newSmap[int, *Conn](),
+		conns:         make(map[int]*Conn),
 	}
-	l.fd.Store(int32(epollFd))
-	l.wakefd.Store(int32(wakeFd))
+
+	l.acceptFn = func() (int, unix.Sockaddr, error) {
+		return unix.Accept4(l.listenFd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+	}
 
 	l.wg.Add(1)
 	go func() {
@@ -155,22 +197,58 @@ func newListener(epollFd, wakeFd int, socket net.Listener, handler *Handler, che
 	return l
 }
 
-func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
-	defer l.drainRetired()
+func (l *listener) notifyWrite(c *Conn) {
+	l.inboxMu.Lock()
+	if l.closed.Load() {
+		l.inboxMu.Unlock()
+		return
+	}
+	l.pendingWrites = append(l.pendingWrites, c)
+	if l.polling.Load() && l.woken.CompareAndSwap(false, true) && l.wakeFd >= 0 {
+		var one [8]byte
+		one[0] = 1
+		_, _ = unix.Write(l.wakeFd, one[:])
+	}
+	l.inboxMu.Unlock()
+}
 
-	epfd := int(l.fd.Load())
-	wakefd := int(l.wakefd.Load())
+func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
+	defer l.cleanup()
+
 	events := make([]syscall.EpollEvent, eventCount)
 
-	// wait for epoll to return some events
 	for {
 		if l.closed.Load() {
 			return
 		}
 
-		ec, err := syscall.EpollWait(epfd, events, int(pollWait.Milliseconds()))
+		now := l.monoNow()
+
+		l.flushDelayed(now)
+		l.purgeWriteBlocked(now)
+		l.purgeIdle(now)
+
+		// Atomically drain any queued writes/closes, or arm polling before EpollWait.
+		l.inboxMu.Lock()
+		if l.closed.Load() {
+			l.inboxMu.Unlock()
+			return
+		}
+		if len(l.pendingWrites) > 0 {
+			l.pendingDrain, l.pendingWrites = l.pendingWrites, l.pendingDrain[:0]
+			l.inboxMu.Unlock()
+			l.processPending(now)
+			continue
+		}
+		l.polling.Store(true)
+		l.woken.Store(false)
+		l.inboxMu.Unlock()
+
+		timeoutMs := l.pollTimeoutMs(now, pollWait)
+		ec, err := syscall.EpollWait(l.fd, events, timeoutMs)
+		l.polling.Store(false)
+
 		if err != nil {
-			// ignore interupted syscall
 			if errors.Is(err, syscall.EINTR) {
 				continue
 			}
@@ -185,161 +263,494 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			return
 		}
 
-		l.drainRetired()
-		l.purgeIdle()
-
-		if ec < 1 {
-			continue
-		}
-
-		now := l.monoNow()
+		now = l.monoNow()
 
 		for i := 0; i < ec; i++ {
 			fd := int(events[i].Fd)
-			if fd == wakefd {
-				if l.closed.Load() {
-					return
-				}
+			if fd == l.wakeFd {
 				var b [8]byte
-				_, _ = unix.Read(wakefd, b[:])
+				_, _ = unix.Read(l.wakeFd, b[:])
 				continue
 			}
 
-			cn, ok := l.conns.load(fd)
+			if fd == l.listenFd {
+				l.acceptConnections(now)
+				continue
+			}
+
+			cn, ok := l.conns[fd]
 			if !ok {
 				continue
 			}
 
-			hup := events[i].Events&unix.POLLHUP != 0
-			hasIn := events[i].Events&unix.POLLIN != 0
+			ev := events[i].Events
+			hup := ev&unix.EPOLLHUP != 0
+			hasErr := ev&unix.EPOLLERR != 0
+			hasIn := ev&unix.EPOLLIN != 0
+			hasOut := ev&unix.EPOLLOUT != 0
 
-			if hup && !hasIn {
-				l.disconnect(fd, cn, io.EOF)
+			if hasOut && cn.loopFlags&loopEpollOut != 0 {
+				l.flushConn(cn, now, true)
+				if cn.loopFlags&loopClosed != 0 {
+					continue
+				}
+			}
+
+			if (hup || hasErr) && !hasIn {
+				derr := io.EOF
+				if hasErr {
+					if serr := socketError(fd); serr != nil {
+						derr = serr
+					}
+				}
+				l.disconnect(fd, cn, derr)
 				continue
 			}
 
-			buf := cn.acquireReadBuffer()
-
-			// buffer data from the underlying connection
-			err = cn.buffer()
-			if err != nil {
-				if errors.Is(err, syscall.EAGAIN) {
-					if hup {
-						l.disconnect(fd, cn, io.EOF)
-					}
-				} else {
-					// there's no data left to read
-					l.disconnect(fd, cn, err)
-				}
+			if !hasIn {
 				continue
 			}
 
-			const maxReads = 10
-			reads := 1
+			l.handleReadable(fd, cn, hup, now)
+		}
 
-			// read until there is no more data in the read buffer.
-			// limit additional socket reads per epoll wakeup so we don't get
-			// dominated by a single connection
-			for !cn.closed() {
-				if buf.b.buffered() == 0 {
-					if !hup || reads >= maxReads {
-						break
-					}
+		// Flush writes and closes produced during this batch on the same tick.
+		l.drainPending(now)
+	}
+}
 
-					err = cn.buffer()
-					if err != nil {
-						if errors.Is(err, syscall.EAGAIN) {
-							l.disconnect(fd, cn, io.EOF)
-						} else {
-							l.disconnect(fd, cn, err)
-						}
-						break
-					}
+func (l *listener) pollTimeoutMs(now int64, pollWait time.Duration) int {
+	var minRem int64 = -1
 
-					reads++
-					continue
-				}
+	if l.delayedHead < len(l.delayed) {
+		rem := l.delayed[l.delayedHead].flushAt - now
+		if rem <= 0 {
+			return 0
+		}
+		minRem = rem
+	}
 
-				// upgrade the connection and write upgrade negotiation
-				// response directly to underlying connection
-				if !cn.upgraded() {
-					end := handshakeEnd(buf.b)
-					if end < 0 {
-						if reads >= maxReads {
-							break
-						}
-
-						err = cn.buffer()
-						if err != nil {
-							if !errors.Is(err, syscall.EAGAIN) {
-								l.disconnect(fd, cn, err)
-							}
-							break
-						}
-
-						reads++
-						continue
-					}
-
-					cn.upgrade()
-
-					err = acceptWs(cn, buf, end, l.readbuf, l.checkOrigin)
-					if err != nil {
-						l.disconnect(fd, cn, err)
-						break
-					}
-
-					if l.handler.OnConnect != nil {
-						l.handler.OnConnect(cn)
-					}
-
-					continue
-				}
-
-				err = l.read(events[i].Fd, cn, buf)
-				if err != nil {
-					if errors.Is(err, ErrDataNeeded) {
-						if reads >= maxReads {
-							break
-						}
-
-						err = cn.buffer()
-						if err != nil {
-							if !errors.Is(err, syscall.EAGAIN) {
-								// there's no data left to read
-								l.disconnect(fd, cn, err)
-							}
-							break
-						}
-
-						reads++
-						continue
-					}
-
-					l.disconnect(fd, cn, err)
-					break
-				}
+	if l.writeDeadline > 0 && len(l.writeBlocked) > 0 {
+		wd := l.writeDeadline.Nanoseconds()
+		for _, c := range l.writeBlocked {
+			rem := (c.writeBlockedAt + wd) - now
+			if rem <= 0 {
+				return 0
 			}
-
-			if cn.closed() {
-				cn.releaseReadBuffer()
-			} else {
-				cn.tryReleaseReadBuffer()
+			if minRem < 0 || rem < minRem {
+				minRem = rem
 			}
+		}
+	}
 
-			if cn.heapindex.Load() > HeapRemoved && now-cn.lastActivity >= l.activityStep {
-				cn.lastActivity = now
-				// reset the timer on the connection
-				l.timermu.Lock()
-				l.timerheap.increase(cn, now)
-				l.timermu.Unlock()
+	if l.readDeadline > 0 && !l.timerheap.isEmpty() {
+		nextExpiry := l.timerheap[0].key + l.readDeadline.Nanoseconds()
+		nextPurge := l.lastPurge + l.purgeInterval
+		target := nextExpiry
+		if nextPurge > target {
+			target = nextPurge
+		}
+		rem := target - now
+		if rem <= 0 {
+			return 0
+		}
+		if minRem < 0 || rem < minRem {
+			minRem = rem
+		}
+	}
+
+	if pollWait > 0 {
+		pw := pollWait.Nanoseconds()
+		if minRem < 0 || pw < minRem {
+			minRem = pw
+		}
+	}
+
+	if minRem < 0 {
+		return -1
+	}
+
+	// Round up sub-millisecond remainders to 1ms so EpollWait doesn't spin.
+	ms := (minRem + int64(time.Millisecond) - 1) / int64(time.Millisecond)
+	if ms < 1 {
+		return 1
+	}
+	return int(ms)
+}
+
+func (l *listener) drainPending(now int64) {
+	l.inboxMu.Lock()
+	if len(l.pendingWrites) == 0 {
+		l.inboxMu.Unlock()
+		return
+	}
+	l.pendingDrain, l.pendingWrites = l.pendingWrites, l.pendingDrain[:0]
+	l.inboxMu.Unlock()
+
+	l.processPending(now)
+}
+
+func (l *listener) processPending(now int64) {
+	for i, c := range l.pendingDrain {
+		l.pendingDrain[i] = nil
+		if c != nil && c.loopFlags&loopClosed == 0 {
+			l.flushConn(c, now, false)
+		}
+	}
+	l.pendingDrain = l.pendingDrain[:0]
+}
+
+func (l *listener) flushDelayed(now int64) {
+	for l.delayedHead < len(l.delayed) {
+		item := l.delayed[l.delayedHead]
+		if item.flushAt > now {
+			break
+		}
+		l.delayed[l.delayedHead] = delayedFlush{}
+		l.delayedHead++
+
+		c := item.conn
+		if c != nil && c.loopFlags&(loopClosed|loopInDelayed) == loopInDelayed && c.flushAt == item.flushAt {
+			c.loopFlags &^= loopInDelayed
+			l.flushConn(c, now, true)
+		}
+	}
+
+	if l.delayedHead == len(l.delayed) {
+		l.delayed = l.delayed[:0]
+		l.delayedHead = 0
+	} else if l.delayedHead > 64 && l.delayedHead*2 >= len(l.delayed) {
+		n := copy(l.delayed, l.delayed[l.delayedHead:])
+		clear(l.delayed[n:])
+		l.delayed = l.delayed[:n]
+		l.delayedHead = 0
+	}
+}
+
+func (l *listener) flushConn(c *Conn, now int64, force bool) {
+	if c.loopFlags&loopClosed != 0 {
+		return
+	}
+
+	useDelay := !force && l.flushDeadline >= time.Millisecond
+
+	c.outMu.Lock()
+	if c.outFlags&outHardClose != 0 {
+		derr := c.closeErr
+		c.discardOutLocked()
+		c.outFlags &^= outQueued | outDeferred
+		c.outMu.Unlock()
+		l.disconnect(int(c.fd), c, derr)
+		return
+	}
+
+	if c.flushing == nil {
+		hasOut := c.out != nil && c.out.len() > 0
+
+		if useDelay && hasOut && c.outFlags&(outFlushImmediate|outDisconnectAfterFlush) == 0 && c.out.len() < l.writebufsize {
+			if c.loopFlags&loopInDelayed == 0 {
+				c.loopFlags |= loopInDelayed
+				c.flushAt = now + l.flushDeadline.Nanoseconds()
+				l.delayed = append(l.delayed, delayedFlush{conn: c, flushAt: c.flushAt})
 			}
+			c.outFlags = (c.outFlags | outDeferred) &^ outQueued
+			c.outMu.Unlock()
+			return
+		}
+
+		c.loopFlags &^= loopInDelayed
+		c.outFlags &^= outDeferred | outFlushImmediate
+
+		if hasOut {
+			c.flushing = c.out
+			c.out = nil
+			if c.state.Load()&stateOutFull != 0 {
+				c.state.And(^stateOutFull)
+			}
+		}
+		if c.outFlags&outDisconnectAfterFlush != 0 {
+			c.loopFlags |= loopDisconnectOnDrain
+			c.disconnectOnDrainErr = c.closeErr
+			c.outFlags &^= outDisconnectAfterFlush
+		}
+		if c.flushing == nil {
+			c.outFlags &^= outQueued
+		}
+	}
+	c.outMu.Unlock()
+
+	for c.flushing != nil {
+		data := c.flushing.bytes()
+		if len(data) == 0 {
+			c.releaseOutBuf(c.flushing)
+			c.flushing = nil
+			break
+		}
+
+		n, err := unix.Write(int(c.fd), data)
+		if n > 0 {
+			c.flushing.advance(n)
+			if c.loopFlags&loopEpollOut != 0 {
+				c.writeBlockedAt = now
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				// Leave outQueued set while write-blocked so further writes batch in c.out
+				// without waking the event loop until EPOLLOUT fires.
+				l.armEpollOut(c, now)
+				return
+			}
+			l.disconnect(int(c.fd), c, err)
+			return
+		}
+
+		if c.flushing.len() == 0 {
+			c.releaseOutBuf(c.flushing)
+			c.flushing = nil
+
+			c.outMu.Lock()
+			if c.outFlags&outHardClose != 0 {
+				derr := c.closeErr
+				c.discardOutLocked()
+				c.outFlags &^= outQueued | outDeferred
+				c.outMu.Unlock()
+				l.disconnect(int(c.fd), c, derr)
+				return
+			}
+			if c.out != nil && c.out.len() > 0 {
+				c.flushing = c.out
+				c.out = nil
+				if c.state.Load()&stateOutFull != 0 {
+					c.state.And(^stateOutFull)
+				}
+				c.outFlags &^= outFlushImmediate | outDeferred
+				c.loopFlags &^= loopInDelayed
+				if c.outFlags&outDisconnectAfterFlush != 0 {
+					c.loopFlags |= loopDisconnectOnDrain
+					c.disconnectOnDrainErr = c.closeErr
+					c.outFlags &^= outDisconnectAfterFlush
+				}
+				c.outMu.Unlock()
+				continue
+			}
+			if c.outFlags&outDisconnectAfterFlush != 0 {
+				c.loopFlags |= loopDisconnectOnDrain
+				c.disconnectOnDrainErr = c.closeErr
+				c.outFlags &^= outDisconnectAfterFlush
+			}
+			c.outFlags &^= outQueued | outDeferred
+			c.outMu.Unlock()
+			break
+		}
+	}
+
+	if c.loopFlags&loopEpollOut != 0 {
+		l.disarmEpollOut(c)
+	}
+
+	if c.loopFlags&loopDisconnectOnDrain != 0 {
+		_ = unix.Shutdown(int(c.fd), unix.SHUT_RDWR)
+		l.disconnect(int(c.fd), c, c.disconnectOnDrainErr)
+	}
+}
+
+func (l *listener) armEpollOut(c *Conn, now int64) {
+	if c.loopFlags&(loopEpollOut|loopClosed) != 0 {
+		return
+	}
+
+	err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, int(c.fd), &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLOUT | unix.EPOLLHUP,
+		Fd:     c.fd,
+	})
+	if err != nil {
+		if !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
+			l.error(err, false)
+		}
+		l.disconnect(int(c.fd), c, err)
+		return
+	}
+
+	c.loopFlags |= loopEpollOut
+	c.writeBlockedAt = now
+	c.writeBlockedIdx = int32(len(l.writeBlocked))
+	l.writeBlocked = append(l.writeBlocked, c)
+}
+
+func (l *listener) disarmEpollOut(c *Conn) {
+	if c.loopFlags&loopEpollOut == 0 {
+		return
+	}
+
+	c.loopFlags &^= loopEpollOut
+	l.removeWriteBlocked(c)
+
+	if c.loopFlags&loopClosed == 0 && l.fd >= 0 {
+		err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, int(c.fd), &unix.EpollEvent{
+			Events: unix.EPOLLIN | unix.EPOLLHUP,
+			Fd:     c.fd,
+		})
+		if err != nil && !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
+			l.error(err, false)
 		}
 	}
 }
 
+func (l *listener) removeWriteBlocked(c *Conn) {
+	idx := int(c.writeBlockedIdx)
+	if idx < 0 {
+		return
+	}
+	last := len(l.writeBlocked) - 1
+	if idx != last {
+		moved := l.writeBlocked[last]
+		l.writeBlocked[idx] = moved
+		moved.writeBlockedIdx = int32(idx)
+	}
+	l.writeBlocked[last] = nil
+	l.writeBlocked = l.writeBlocked[:last]
+	c.writeBlockedIdx = -1
+}
+
+func (l *listener) purgeWriteBlocked(now int64) {
+	if l.writeDeadline <= 0 || len(l.writeBlocked) == 0 {
+		return
+	}
+
+	wd := l.writeDeadline.Nanoseconds()
+	for i := len(l.writeBlocked) - 1; i >= 0; i-- {
+		c := l.writeBlocked[i]
+		if now-c.writeBlockedAt >= wd {
+			l.disconnect(int(c.fd), c, os.ErrDeadlineExceeded)
+		}
+	}
+}
+
+func (l *listener) handleReadable(fd int, cn *Conn, hup bool, now int64) {
+	buf := cn.acquireReadBuffer()
+
+	err := cn.buffer()
+	if err != nil {
+		if errors.Is(err, syscall.EAGAIN) {
+			if hup {
+				l.disconnect(fd, cn, io.EOF)
+			} else {
+				cn.tryReleaseReadBuffer()
+			}
+		} else {
+			l.disconnect(fd, cn, err)
+		}
+		return
+	}
+
+	const maxReads = 10
+	reads := 1
+
+	for cn.loopFlags&loopClosed == 0 && !cn.disconnecting() {
+		if buf.b.buffered() == 0 {
+			if !hup || reads >= maxReads {
+				break
+			}
+
+			err = cn.buffer()
+			if err != nil {
+				if errors.Is(err, syscall.EAGAIN) {
+					l.disconnect(fd, cn, io.EOF)
+				} else {
+					l.disconnect(fd, cn, err)
+				}
+				break
+			}
+
+			reads++
+			continue
+		}
+
+		if cn.loopFlags&loopUpgraded == 0 {
+			end := handshakeEnd(buf.b)
+			if end < 0 {
+				if reads >= maxReads {
+					break
+				}
+
+				err = cn.buffer()
+				if err != nil {
+					if !errors.Is(err, syscall.EAGAIN) {
+						l.disconnect(fd, cn, err)
+					}
+					break
+				}
+
+				reads++
+				continue
+			}
+
+			cn.loopFlags |= loopUpgraded
+
+			err = acceptWs(cn, buf, end, l.readbuf, l.checkOrigin)
+			if err != nil {
+				l.disconnect(fd, cn, err)
+				break
+			}
+
+			if cn.flushing != nil {
+				l.armEpollOut(cn, now)
+			}
+
+			if l.handler.OnConnect != nil {
+				l.handler.OnConnect(cn)
+			}
+
+			continue
+		}
+
+		err = l.read(int32(fd), cn, buf)
+		if err != nil {
+			if errors.Is(err, ErrDataNeeded) {
+				if reads >= maxReads {
+					break
+				}
+
+				err = cn.buffer()
+				if err != nil {
+					if !errors.Is(err, syscall.EAGAIN) {
+						l.disconnect(fd, cn, err)
+					}
+					break
+				}
+
+				reads++
+				continue
+			}
+
+			l.disconnect(fd, cn, err)
+			break
+		}
+
+		if cn.state.Load()&stateOutFull != 0 && cn.loopFlags&(loopEpollOut|loopClosed) == 0 {
+			l.flushConn(cn, now, false)
+		}
+	}
+
+	if cn.loopFlags&loopClosed != 0 {
+		cn.releaseReadBuffer()
+	} else {
+		cn.tryReleaseReadBuffer()
+	}
+
+	if cn.loopFlags&loopClosed == 0 && cn.heapindex > HeapRemoved && now-cn.lastActivity >= l.activityStep {
+		cn.lastActivity = now
+		l.timerheap.increase(cn, now)
+	}
+}
+
 func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
-	if conn.closed() {
+	if conn.loopFlags&loopClosed != 0 {
 		return ErrConnectionAlreadyClosed
 	}
 
@@ -351,7 +762,6 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 		}
 
 		if conn.closing() {
-			// we've already sent a closing handshake and received an invalid frame
 			return ce
 		}
 
@@ -370,7 +780,6 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 	}
 
 	if conn.closing() && op != opClose {
-		// if we have a non-close frame after we have started the closing handshake, skip it
 		if inlineConsume > 0 {
 			_ = buf.b.advanceRead(inlineConsume)
 		} else {
@@ -421,8 +830,7 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 	case opClose:
 		buf.resetControl()
 		if conn.closing() {
-			conn.close()
-			_ = conn.shutdownSocket()
+			_ = unix.Shutdown(int(conn.fd), unix.SHUT_RDWR)
 			l.disconnect(int(fd), conn, nil)
 			return nil
 		}
@@ -466,10 +874,7 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 		return 0, nil, 0, err
 	}
 
-	// validate this frame after we have read data to avoid
-	// epoll waking us up again to read the remaining bytes
 	if buf.h.Rsv > 0 {
-		// we don't support rsv bits > 0
 		return 0, nil, 0, ErrInvalidRSVBits
 	}
 
@@ -478,17 +883,14 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 	}
 
 	if buf.h.isReserved() {
-		// reserved op code used
 		return 0, nil, 0, ErrInvalidOpCode
 	}
 
 	if buf.h.isControl() {
 		if !buf.h.Fin {
-			// control frames cannot be fragmented
 			return 0, nil, 0, ErrInvalidContinuation
 		}
 		if buf.h.Length > 125 {
-			// control frames cannot have payloads over 125 bytes
 			return 0, nil, 0, ErrInvalidControlLength
 		}
 		if buf.h.OpCode == opClose && buf.h.Length == 1 {
@@ -500,39 +902,28 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 
 	switch buf.h.OpCode {
 	case opText, opBinary:
-		// try to set a continuation op code
-		if !conn.setContinuation(buf.h.OpCode) {
-			// if this is a text or binary message and not final
-			// and we coudln't set the op code for a continuation
-			// due to an existing cotinuation, fail
+		if conn.continuation != 0 {
 			return 0, nil, 0, ErrInvalidContinuation
 		}
+		conn.continuation = buf.h.OpCode
 
 		if !buf.h.Fin {
-			// return this frame as a continuation
 			buf.h.OpCode = opContinuation
 		} else {
-			// reset the continuation as this is a final frame
-			conn.resetContinuation()
+			conn.continuation = 0
 		}
 
 		isMessage = true
 	case opContinuation:
-		if conn.continuation() == 0 {
-			// we've received a continuation frame
-			// that was not started with a text or
-			// binary op frame, so fail
+		if conn.continuation == 0 {
 			return 0, nil, 0, ErrInvalidContinuation
 		}
 
 		isMessage = true
 
 		if buf.h.Fin {
-			// we've reached the last continuation frame
-			// so reset the op code and give this header
-			// its real opcode
-			buf.h.OpCode = conn.continuation()
-			conn.resetContinuation()
+			buf.h.OpCode = conn.continuation
+			conn.continuation = 0
 		}
 	}
 
@@ -596,8 +987,6 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 	}
 
 	if buf.h.remaining > 0 {
-		// we haven't finished this frame yet, so wait
-		// for more data be buffered if available
 		return 0, nil, 0, ErrDataNeeded
 	}
 
@@ -610,7 +999,6 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 
 	payload := buf.f[:buf.flen]
 
-	// validate control payload
 	if op == opClose && len(payload) >= 2 {
 		code := CloseStatus(binary.BigEndian.Uint16(payload[:2]))
 
@@ -626,58 +1014,53 @@ func (l *listener) assembleFrame(conn *Conn, buf *rbuf) (opCode, []byte, int, er
 	return op, payload, 0, nil
 }
 
-func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
+func (l *listener) acceptConnections(now int64) {
+	const maxAccepts = 64
+
+	for i := 0; i < maxAccepts; i++ {
+		nfd, sa, err := l.acceptFn()
+		if err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				return
+			}
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.ECONNABORTED) {
+				continue
+			}
+			if l.closed.Load() && (errors.Is(err, unix.EBADF) || errors.Is(err, unix.EINVAL)) {
+				return
+			}
+			l.error(err, false)
+			return
+		}
+
+		_ = unix.SetsockoptInt(nfd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+
+		l.register(nfd, sockaddrToTCPAddr(sa), now)
+	}
+}
+
+func (l *listener) register(fd int, remoteAddr net.Addr, now int64) {
 	if fd < 0 || l.closed.Load() {
-		_ = conn.Close()
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
 		return
 	}
 
-	err := unix.SetNonblock(fd, true)
-	if err != nil {
-		_ = conn.Close()
-		l.error(fmt.Errorf("failed to set non-blocking socket: %w", err), false)
-		return
-	}
-
-	bc := newBufConn(
-		conn,
-		fd,
-		raw,
-		l.readbufpool,
-		l.writebufpool,
-		l.flushDeadline,
-		l.writeDeadline,
-		func(bc *Conn, err error) {
-			l.teardown(fd, bc, err)
-		},
-	)
-
-	now := l.monoNow()
+	bc := newConn(fd, l, remoteAddr)
 	bc.lastActivity = now
 
-	l.timermu.Lock()
 	l.timerheap.push(now, bc)
-	l.timermu.Unlock()
+	l.conns[fd] = bc
 
-	l.conns.store(fd, bc)
-
-	epfd := int(l.fd.Load())
-	if epfd < 0 {
-		smapCompareAndDelete(l.conns, fd, bc)
-		l.timermu.Lock()
-		l.timerheap.delete(bc)
-		l.timermu.Unlock()
-		_ = conn.Close()
-		return
-	}
-
-	err = unix.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
+	err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLHUP,
+		Fd:     int32(fd),
+	})
 	if err != nil {
-		smapCompareAndDelete(l.conns, fd, bc)
-		l.timermu.Lock()
+		delete(l.conns, fd)
 		l.timerheap.delete(bc)
-		l.timermu.Unlock()
-		_ = conn.Close()
+		_ = unix.Close(fd)
 		if !l.closed.Load() {
 			l.error(fmt.Errorf("failed to add conn fd to epoll: %w", err), false)
 		}
@@ -689,35 +1072,25 @@ func (l *listener) monoNow() int64 {
 	return time.Since(l.startedAt).Nanoseconds()
 }
 
-func (l *listener) purgeIdle() {
-	now := l.monoNow()
-
-	if now-l.lastPurge < l.purgeInterval {
+func (l *listener) purgeIdle(now int64) {
+	if l.readDeadline <= 0 || now-l.lastPurge < l.purgeInterval {
 		return
 	}
 
 	l.lastPurge = now
-
 	cutoff := now - l.readDeadline.Nanoseconds()
 
-	var expired []*Conn
-
-	l.timermu.Lock()
 	for {
 		conn := l.timerheap.popIf(cutoff)
 		if conn == nil {
 			break
 		}
 
-		expired = append(expired, conn)
-	}
-	l.timermu.Unlock()
-
-	for _, conn := range expired {
-		err := conn.closeImmediatelyWith(CloseStatusGoingAway, ErrConnectionTimeout.Reason, true, ErrConnectionTimeout)
+		err := conn.closeWith(CloseStatusGoingAway, ErrConnectionTimeout.Reason, true, ErrConnectionTimeout)
 		if err == ErrConnectionAlreadyClosed {
-			conn.close()
-			conn.quit(conn, ErrConnectionTimeout)
+			l.disconnect(int(conn.fd), conn, ErrConnectionTimeout)
+		} else {
+			l.flushConn(conn, now, true)
 		}
 	}
 }
@@ -732,57 +1105,40 @@ func (l *listener) pongWs(conn *Conn, payload []byte) error {
 	return conn.writeControl(opPong, payload)
 }
 
-func (l *listener) drainRetired() {
-	l.retiredMu.Lock()
-	if len(l.retired) == 0 {
-		l.retiredMu.Unlock()
-		return
-	}
-	conns := l.retired
-	l.retired = nil
-	l.retiredMu.Unlock()
-
-	for _, c := range conns {
-		c.releaseReadBuffer()
-	}
-}
-
-func (l *listener) disconnect(fd int, conn *Conn, derr error) {
-	l.teardown(fd, conn, derr)
-	conn.releaseReadBuffer()
-}
-
-func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
-	if l.conns == nil || !smapCompareAndDelete(l.conns, fd, conn) {
+func (l *listener) disconnect(fd int, conn *Conn, derr error) bool {
+	if cur, ok := l.conns[fd]; !ok || cur != conn {
 		return false
 	}
 
-	if epfd := int(l.fd.Load()); epfd >= 0 {
-		err := unix.EpollCtl(epfd, syscall.EPOLL_CTL_DEL, fd, &unix.EpollEvent{Events: unix.POLLIN | unix.POLLHUP, Fd: int32(fd)})
-		if err != nil {
-			if !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
-				l.error(err, false)
-			}
-		}
-	}
+	delete(l.conns, fd)
 
-	err := conn.Conn.Close()
-	if err != nil {
-		if !errors.Is(err, net.ErrClosed) {
+	if l.fd >= 0 {
+		err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_DEL, fd, &unix.EpollEvent{
+			Events: unix.EPOLLIN | unix.EPOLLHUP,
+			Fd:     int32(fd),
+		})
+		if err != nil && !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
 			l.error(err, false)
 		}
 	}
 
-	if conn.heapindex.Load() > HeapRemoved {
-		l.timermu.Lock()
-		l.timerheap.delete(conn)
-		l.timermu.Unlock()
+	if conn.loopFlags&loopEpollOut != 0 {
+		conn.loopFlags &^= loopEpollOut
+		l.removeWriteBlocked(conn)
 	}
 
-	if conn.hasreadbuf.Load() {
-		l.retiredMu.Lock()
-		l.retired = append(l.retired, conn)
-		l.retiredMu.Unlock()
+	if conn.heapindex > HeapRemoved {
+		l.timerheap.delete(conn)
+	}
+
+	conn.loopFlags &^= loopInDelayed
+	conn.markClosedOnLoop()
+	conn.releaseReadBuffer()
+
+	if fd >= 0 {
+		if err := unix.Close(fd); err != nil && !errors.Is(err, syscall.EBADF) {
+			l.error(err, false)
+		}
 	}
 
 	if l.handler.OnDisconnect != nil {
@@ -792,51 +1148,108 @@ func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
 	return true
 }
 
-func (l *listener) shutdown() error {
-	l.closed.Store(true)
-
+func (l *listener) cleanup() {
 	var errs []error
 
-	if l.socket != nil {
-		if err := l.socket.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+	if l.listenFd >= 0 {
+		if l.fd >= 0 {
+			_ = unix.EpollCtl(l.fd, syscall.EPOLL_CTL_DEL, l.listenFd, nil)
+		}
+		if err := unix.Close(l.listenFd); err != nil && !errors.Is(err, syscall.EBADF) {
 			errs = append(errs, err)
+		}
+		l.listenFd = -1
+	}
+
+	for fd, conn := range l.conns {
+		l.disconnect(fd, conn, net.ErrClosed)
+	}
+
+	l.inboxMu.Lock()
+	pending := l.pendingWrites
+	l.pendingWrites = nil
+	l.inboxMu.Unlock()
+
+	for _, c := range pending {
+		if c != nil {
+			c.outMu.Lock()
+			c.discardOutLocked()
+			c.outFlags &^= outQueued
+			c.outMu.Unlock()
 		}
 	}
 
-	if wakefd := int(l.wakefd.Load()); wakefd >= 0 {
-		var one [8]byte
-		one[0] = 1
-		_, _ = unix.Write(wakefd, one[:])
+	clear(l.delayed)
+	l.delayed = nil
+	l.delayedHead = 0
+
+	clear(l.writeBlocked)
+	l.writeBlocked = nil
+
+	if l.fd >= 0 {
+		if err := unix.Close(l.fd); err != nil && !errors.Is(err, syscall.EBADF) {
+			errs = append(errs, err)
+		}
+		l.fd = -1
 	}
 
-	if l.conns != nil {
-		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
-			l.teardown(fd, conn, net.ErrClosed)
-			return true
-		})
+	l.shutdownErr = errors.Join(errs...)
+}
+
+func (l *listener) shutdown() error {
+	l.inboxMu.Lock()
+	alreadyClosed := l.closed.Swap(true)
+	if !alreadyClosed && l.polling.Load() && l.wakeFd >= 0 {
+		var one [8]byte
+		one[0] = 1
+		_, _ = unix.Write(l.wakeFd, one[:])
+	}
+	l.inboxMu.Unlock()
+
+	if alreadyClosed {
+		return nil
 	}
 
 	l.wg.Wait()
 
-	if l.conns != nil {
-		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
-			l.teardown(fd, conn, net.ErrClosed)
-			return true
-		})
-	}
-	l.drainRetired()
-
-	if wakefd := int(l.wakefd.Swap(-1)); wakefd >= 0 {
-		if err := unix.Close(wakefd); err != nil && !errors.Is(err, syscall.EBADF) {
-			errs = append(errs, err)
-		}
+	var errs []error
+	if l.shutdownErr != nil {
+		errs = append(errs, l.shutdownErr)
 	}
 
-	if epfd := int(l.fd.Swap(-1)); epfd >= 0 {
-		if err := unix.Close(epfd); err != nil && !errors.Is(err, syscall.EBADF) {
+	l.inboxMu.Lock()
+	wakeFd := l.wakeFd
+	l.wakeFd = -1
+	l.inboxMu.Unlock()
+
+	if wakeFd >= 0 {
+		if err := unix.Close(wakeFd); err != nil && !errors.Is(err, syscall.EBADF) {
 			errs = append(errs, err)
 		}
 	}
 
 	return errors.Join(errs...)
+}
+
+func socketError(fd int) error {
+	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if err != nil || n == 0 {
+		return nil
+	}
+	return syscall.Errno(n)
+}
+
+func sockaddrToTCPAddr(sa unix.Sockaddr) net.Addr {
+	switch v := sa.(type) {
+	case *unix.SockaddrInet4:
+		ip := make(net.IP, net.IPv4len)
+		copy(ip, v.Addr[:])
+		return &net.TCPAddr{IP: ip, Port: v.Port}
+	case *unix.SockaddrInet6:
+		ip := make(net.IP, net.IPv6len)
+		copy(ip, v.Addr[:])
+		return &net.TCPAddr{IP: ip, Port: v.Port}
+	default:
+		return nil
+	}
 }
