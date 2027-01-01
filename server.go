@@ -3,7 +3,6 @@ package wsev
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"errors"
@@ -28,25 +27,26 @@ var (
 
 const (
 	DefaultBufferSize          = 1 << 14
-	DefaultBufferFlushDeadline = time.Millisecond * 50
+	DefaultBufferFlushDeadline = 0
 	DefaultReadDeadline        = time.Second
 	DefaultWriteDeadline       = time.Second * 10
 	DefaultMaxMessageSize      = 1 << 24
-	DefaultEpollWaitDeadline   = time.Millisecond * 10
+	DefaultEpollWaitDeadline   = 0
 	DefaultEpollEventSize      = 128
 )
 
 type option func(s *Server)
 
-// WithReadDeadline sets the read deadline option when reading from sockets that have data available
+// WithReadDeadline sets the idle read deadline for connections.
 func WithReadDeadline(deadline time.Duration) option {
 	return func(s *Server) {
 		s.readDeadline = deadline
 	}
 }
 
-// WithWriteBufferDeadline sets the timeout for flushing the buffer
-// to the underlying connection
+// WithWriteBufferDeadline sets an optional delay for batching outbound writes
+// across epoll iterations. A zero duration (the default) flushes buffered writes
+// immediately at the end of each epoll iteration.
 func WithWriteBufferDeadline(deadline time.Duration) option {
 	return func(s *Server) {
 		s.writeBufferDeadline = deadline
@@ -65,22 +65,23 @@ func WithMaxMessageSize(size int64) option {
 	}
 }
 
-// WithWriteBufferSize sets the size of write buffer used for a connection
-// when the buffer exceeds this size, it will be flushed
+// WithWriteBufferSize sets the initial size of the pooled write buffer for a connection.
+// When a delayed flush deadline is configured and buffered bytes reach this threshold,
+// the buffer is flushed immediately.
 func WithWriteBufferSize(size int) option {
 	return func(s *Server) {
 		s.writeBufferSize = size
 	}
 }
 
-// WithReadBufferSize sets the size of read buffer used for a connection
+// WithReadBufferSize sets the size of read buffer used for a connection.
 func WithReadBufferSize(size int) option {
 	return func(s *Server) {
 		s.readBufferSize = size
 	}
 }
 
-// WithListeners sets the number of listeners, defaults to GOMAXPROCS
+// WithListeners sets the number of listeners, defaults to GOMAXPROCS.
 func WithListeners(count int) option {
 	return func(s *Server) {
 		if count < 0 {
@@ -98,14 +99,16 @@ func WithCheckOrigin(fn func(r *http.Request) bool) option {
 	}
 }
 
-// WithEpollWaitDuration sets the time an epoll event iteration will wait until returning with the currently available events
+// WithEpollWaitDuration sets a maximum cap on how long epoll_wait blocks before returning.
+// When zero (the default), epoll_wait sleeps dynamically until the next timer deadline
+// or an incoming socket/wakeup event.
 func WithEpollWaitDuration(duration time.Duration) option {
 	return func(s *Server) {
 		s.epollWaitDuration = duration
 	}
 }
 
-// WithEpollEventSize sets the size of the buffer that holds epoll events
+// WithEpollEventSize sets the size of the buffer that holds epoll events.
 func WithEpollEventSize(size int) option {
 	return func(s *Server) {
 		s.epollEventSize = size
@@ -175,9 +178,9 @@ func New(handler *Handler, opts ...option) *Server {
 		opts[i](s)
 	}
 
-	maxPooledCap := s.readBufferSize * 4
-	if maxPooledCap < 64*1024 {
-		maxPooledCap = 64 * 1024
+	maxReadPooledCap := s.readBufferSize * 4
+	if maxReadPooledCap < 64*1024 {
+		maxReadPooledCap = 64 * 1024
 	}
 
 	s.rbuffers = sync.Pool{
@@ -191,16 +194,22 @@ func New(handler *Handler, opts ...option) *Server {
 				b:       cbuf,
 				m:       make([]byte, 0, s.readBufferSize),
 				initCap: s.readBufferSize,
-				maxCap:  maxPooledCap,
+				maxCap:  maxReadPooledCap,
 			}
 		},
 	}
 
+	maxWritePooledCap := s.writeBufferSize * 4
+	if maxWritePooledCap < 64*1024 {
+		maxWritePooledCap = 64 * 1024
+	}
+
 	s.wbuffers = sync.Pool{
 		New: func() any {
-			return &wbuf{
-				b: bufio.NewWriterSize(nil, s.writeBufferSize),
-				c: newWriteCodec(),
+			return &outbuf{
+				b:       make([]byte, 0, s.writeBufferSize),
+				initCap: s.writeBufferSize,
+				maxCap:  maxWritePooledCap,
 			}
 		},
 	}
@@ -230,58 +239,66 @@ func (s *Server) Serve(port int) error {
 		}
 	}
 
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			var serr error
-
-			err := c.Control(func(fd uintptr) {
-				// set SO_REUSEPORT so multiple listeners can listen on the same port
-				serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-			})
-
-			if err != nil {
-				return err
-			}
-
-			return serr
-		},
-	}
+	boundPort := port
 
 	for i := 0; i < len(s.listeners); i++ {
-		socket, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf(":%d", port))
+		listenFd, localAddr, err := listenSocket(boundPort)
 		if err != nil {
 			cleanup(s.listeners[:i])
 			return err
 		}
 
-		fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+		if boundPort == 0 {
+			if ta, ok := localAddr.(*net.TCPAddr); ok {
+				boundPort = ta.Port
+			}
+		}
+
+		epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 		if err != nil {
-			_ = socket.Close()
+			_ = unix.Close(listenFd)
 			cleanup(s.listeners[:i])
 			return err
 		}
 
 		wakefd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 		if err != nil {
-			_ = unix.Close(fd)
-			_ = socket.Close()
+			_ = unix.Close(epfd)
+			_ = unix.Close(listenFd)
 			cleanup(s.listeners[:i])
 			return err
 		}
 
-		err = unix.EpollCtl(fd, syscall.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(wakefd)})
+		err = unix.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, wakefd, &unix.EpollEvent{
+			Events: unix.EPOLLIN,
+			Fd:     int32(wakefd),
+		})
 		if err != nil {
 			_ = unix.Close(wakefd)
-			_ = unix.Close(fd)
-			_ = socket.Close()
+			_ = unix.Close(epfd)
+			_ = unix.Close(listenFd)
+			cleanup(s.listeners[:i])
+			return err
+		}
+
+		err = unix.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, listenFd, &unix.EpollEvent{
+			Events: unix.EPOLLIN,
+			Fd:     int32(listenFd),
+		})
+		if err != nil {
+			_ = unix.Close(wakefd)
+			_ = unix.Close(epfd)
+			_ = unix.Close(listenFd)
 			cleanup(s.listeners[:i])
 			return err
 		}
 
 		l := newListener(
-			fd,
+			i,
+			epfd,
+			listenFd,
 			wakefd,
-			socket,
+			localAddr,
 			s.handler,
 			s.checkOrigin,
 			s.epollEventSize,
@@ -296,43 +313,12 @@ func (s *Server) Serve(port int) error {
 		)
 
 		s.listeners[i] = l
-
-		l.wg.Add(1)
-		go func(l *listener) {
-			defer l.wg.Done()
-			s.accept(l)
-		}(l)
 	}
 
 	return nil
 }
 
-func (s *Server) accept(l *listener) {
-	var backoff time.Duration
-
-	for {
-		conn, err := l.socket.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-
-			s.error(err, false)
-
-			backoff = min(max(backoff*2, 5*time.Millisecond), time.Second)
-			time.Sleep(backoff)
-
-			continue
-		}
-
-		backoff = 0
-
-		fd, raw := connectionRaw(conn)
-		l.register(fd, raw, conn)
-	}
-}
-
-// Close closes all of the http servers
+// Close closes all listeners and their active connections.
 func (s *Server) Close() error {
 	var errs []error
 
@@ -348,10 +334,47 @@ func (s *Server) Close() error {
 	return errors.Join(errs...)
 }
 
-func (s *Server) error(err error, isFatal bool) {
-	if s.handler.OnError != nil {
-		s.handler.OnError(err, isFatal)
+func listenSocket(port int) (int, net.Addr, error) {
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err == nil {
+		// Allow dual-stack IPv4+IPv6 connections on the same socket.
+		if serr := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 0); serr == nil {
+			if err = configureAndListen(fd, &unix.SockaddrInet6{Port: port}); err == nil {
+				sa, _ := unix.Getsockname(fd)
+				return fd, sockaddrToTCPAddr(sa), nil
+			}
+			_ = unix.Close(fd)
+			return -1, nil, err
+		}
+		_ = unix.Close(fd)
 	}
+
+	// Fallback to IPv4 if IPv6 or dual-stack is unavailable.
+	fd, err = unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, nil, err
+	}
+
+	if err = configureAndListen(fd, &unix.SockaddrInet4{Port: port}); err != nil {
+		_ = unix.Close(fd)
+		return -1, nil, err
+	}
+
+	sa, _ := unix.Getsockname(fd)
+	return fd, sockaddrToTCPAddr(sa), nil
+}
+
+func configureAndListen(fd int, sa unix.Sockaddr) error {
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return err
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		return err
+	}
+	if err := unix.Bind(fd, sa); err != nil {
+		return err
+	}
+	return unix.Listen(fd, unix.SOMAXCONN)
 }
 
 func handshakeEnd(cb *circbuf) int {
@@ -374,7 +397,6 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func
 		return err
 	}
 
-	// wrap our read buffer in a temporary bufio reader
 	rb.Reset(bytes.NewReader(request))
 
 	// https://datatracker.ietf.org/doc/html/rfc6455#section-4.2.1
@@ -388,71 +410,60 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func
 		return err
 	}
 
-	conn.armWriteDeadline()
-
 	h := r.Header
 
-	// check the client is running at least HTTP/1.1
 	if !r.ProtoAtLeast(1, 1) {
 		return writeHeader(
-			conn.Conn,
+			conn,
 			http.StatusUpgradeRequired,
 			errors.New("unsupported client http version"),
 		)
 	}
 
-	// check this is a get request
 	if r.Method != http.MethodGet {
 		return writeHeader(
-			conn.Conn,
+			conn,
 			http.StatusUpgradeRequired,
 			errors.New("unsupported http method"),
 		)
 	}
 
-	// check request header contains the 'Connection: Upgrade' and 'Upgrade: websocket' headers
 	if !headerHasToken(h, "Connection", "upgrade") || !headerHasToken(h, "Upgrade", "websocket") {
 		return writeHeader(
-			conn.Conn,
+			conn,
 			http.StatusUpgradeRequired,
 			errors.New("invalid upgrade headers"),
 		)
 	}
 
-	// validate Sec-WebSocket-Key header
 	socketKey, err := enc.DecodeString(h.Get("Sec-WebSocket-Key"))
 	if err != nil {
 		return writeHeader(
-			conn.Conn,
+			conn,
 			http.StatusUpgradeRequired,
 			errors.New("invalid Sec-Websocket-Key base64"),
 		)
 	}
 
-	// check Sec-WebSocket-Key is at least 16 bytes
 	if len(socketKey) != 16 {
 		return writeHeader(
-			conn.Conn,
+			conn,
 			http.StatusUpgradeRequired,
 			errors.New("invalid Sec-Websocket-Key base64 length"),
 		)
 	}
 
-	// check the client is running websocket version 13
 	if h.Get("Sec-WebSocket-Version") != "13" {
-		_, _ = fmt.Fprintf(
-			conn.Conn,
-			"HTTP/1.1 %d %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-			http.StatusUpgradeRequired,
-			http.StatusText(http.StatusUpgradeRequired),
-		)
+		var resp [128]byte
+		b := append(resp[:0], "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n\r\n"...)
+		_ = conn.writeHandshake(b, false)
 		return errors.New("invalid Sec-Websocket-Version")
 	}
 
 	if checkOrigin != nil {
 		if !checkOrigin(r) {
 			return writeHeader(
-				conn.Conn,
+				conn,
 				http.StatusForbidden,
 				errors.New("origin rejected"),
 			)
@@ -463,7 +474,7 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func
 			o, err := url.Parse(origin)
 			if err != nil {
 				return writeHeader(
-					conn.Conn,
+					conn,
 					http.StatusForbidden,
 					errors.New("invalid Origin header"),
 				)
@@ -471,7 +482,7 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func
 
 			if !strings.EqualFold(o.Host, r.Host) {
 				return writeHeader(
-					conn.Conn,
+					conn,
 					http.StatusForbidden,
 					errors.New("origin header does not match hostname"),
 				)
@@ -480,24 +491,22 @@ func acceptWs(conn *Conn, buf *rbuf, end int, rb *bufio.Reader, checkOrigin func
 	}
 
 	// https://datatracker.ietf.org/doc/html/rfc6455#section-4.2.2
-
-	// hash the key with the unique string specified by the spec
 	sh := sha1.New()
 	sh.Write([]byte(h.Get("Sec-WebSocket-Key")))
 	sh.Write(wsAcceptID)
 
-	// write response
-	_, err = fmt.Fprintf(
-		conn.Conn,
-		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
-		enc.EncodeToString(sh.Sum(nil)),
-	)
+	var sum [sha1.Size]byte
+	sh.Sum(sum[:0])
 
-	if err != nil {
-		return err
-	}
+	var acceptBuf [28]byte
+	enc.Encode(acceptBuf[:], sum[:])
 
-	return nil
+	var resp [160]byte
+	b := append(resp[:0], "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "...)
+	b = append(b, acceptBuf[:]...)
+	b = append(b, "\r\n\r\n"...)
+
+	return conn.writeHandshake(b, true)
 }
 
 func headerHasToken(h http.Header, name, token string) bool {
@@ -512,35 +521,8 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-func connectionRaw(conn net.Conn) (int, syscall.RawConn) {
-	sc, ok := conn.(syscall.Conn)
-	if !ok {
-		return -1, nil
-	}
-
-	raw, err := sc.SyscallConn()
-	if err != nil {
-		return -1, nil
-	}
-
-	var fd int
-	err = raw.Control(func(f uintptr) {
-		fd = int(f)
-	})
-
-	if err != nil {
-		return -1, nil
-	}
-
-	return fd, raw
-}
-
-func writeHeader(conn net.Conn, status int, err error) error {
-	_, _ = fmt.Fprintf(
-		conn,
-		"HTTP/1.1 %d %s\r\n\r\n",
-		status,
-		http.StatusText(status),
-	)
+func writeHeader(conn *Conn, status int, err error) error {
+	resp := fmt.Sprintf("HTTP/1.1 %d %s\r\n\r\n", status, http.StatusText(status))
+	_ = conn.writeHandshake([]byte(resp), false)
 	return err
 }

@@ -23,7 +23,7 @@ import (
 )
 
 type testevent struct {
-	conn net.Conn
+	conn *Conn
 	err  error
 	msg  []byte
 }
@@ -320,10 +320,11 @@ func TestServerSendMasked(t *testing.T) {
 		// mask the data
 		cipher(data, h.Mask, 0)
 
-		err = codec.WriteHeader((*send).conn.(*Conn).Conn, h)
+		hd, err := codec.BuildHeader(h)
 		RequireNil(t, err)
 
-		_, err := (*send).conn.(*Conn).Conn.Write(data)
+		frame := append(append([]byte(nil), hd...), data...)
+		_, err = (*send).conn.writeRaw(frame)
 		RequireNil(t, err)
 
 		h.reset()
