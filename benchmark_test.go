@@ -151,7 +151,7 @@ func BenchmarkBroadcast(b *testing.B) {
 
 	for _, size := range payloadSizes {
 		b.Run(fmt.Sprintf("Size_%d", size), func(b *testing.B) {
-			var connections []net.Conn
+			var connections []*Conn
 			var lock sync.Mutex
 			var wg sync.WaitGroup
 			wg.Add(10)

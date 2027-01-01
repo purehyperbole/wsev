@@ -165,20 +165,20 @@ func TestStaleTeardownKeepsReusedFd(t *testing.T) {
 	defer unix.Close(epfd)
 
 	l := &listener{
+		fd:      epfd,
+		wakeFd:  -1,
 		handler: &Handler{},
-		conns:   newSmap[int, *Conn](),
+		conns:   make(map[int]*Conn),
 	}
-	l.fd.Store(int32(epfd))
-	l.wakefd.Store(-1)
 
-	stale := &Conn{}
-	current := &Conn{}
+	stale := &Conn{heapindex: HeapUnassigned, writeBlockedIdx: -1}
+	current := &Conn{heapindex: HeapUnassigned, writeBlockedIdx: -1}
 
-	l.conns.store(42, current)
+	l.conns[42] = current
 
-	RequireFalse(t, l.teardown(42, stale, nil))
+	RequireFalse(t, l.disconnect(42, stale, nil))
 
-	v, ok := l.conns.load(42)
+	v, ok := l.conns[42]
 	RequireTrue(t, ok)
 	RequireTrue(t, v == current)
 }
@@ -456,44 +456,34 @@ func TestIdleConnectionPurgedUnderLoad(t *testing.T) {
 	}
 }
 
-type flakyListener struct {
-	net.Listener
-	failures int
-	calls    int
-}
-
-func (f *flakyListener) Accept() (net.Conn, error) {
-	f.calls++
-
-	if f.calls <= f.failures {
-		return nil, syscall.EMFILE
-	}
-
-	return nil, net.ErrClosed
-}
-
 func TestAcceptSurvivesTransientErrors(t *testing.T) {
 	var errs []error
 	var fatal bool
+	var calls int
 
-	s := New(&Handler{
-		OnError: func(err error, isFatal bool) {
-			errs = append(errs, err)
-			fatal = fatal || isFatal
+	l := &listener{
+		handler: &Handler{
+			OnError: func(err error, isFatal bool) {
+				errs = append(errs, err)
+				fatal = fatal || isFatal
+			},
 		},
-	})
+		conns: make(map[int]*Conn),
+	}
 
-	fl := &flakyListener{failures: 3}
+	l.acceptFn = func() (int, unix.Sockaddr, error) {
+		calls++
+		if calls <= 3 {
+			return -1, nil, syscall.EMFILE
+		}
+		return -1, nil, syscall.EAGAIN
+	}
 
-	done := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		l.acceptConnections(0)
+	}
 
-	go func() {
-		s.accept(&listener{socket: fl})
-		close(done)
-	}()
-
-	RequireNil(t, timeout(done, 2*time.Second))
-	RequireEqual(t, 4, fl.calls)
+	RequireEqual(t, 4, calls)
 	RequireEqual(t, 3, len(errs))
 	RequireFalse(t, fatal)
 }
