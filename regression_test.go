@@ -871,7 +871,7 @@ func TestReadBufferReleasedOnClientCloseAndExternalClose(t *testing.T) {
 	RequireNil(t, err)
 
 	time.Sleep(30 * time.Millisecond)
-	RequireFalse(t, (*sc1).hasreadbuf.Load())
+	RequireFalse(t, (*sc1).hasReadBuf())
 
 	// 2. Client sends a partial frame so readbuf stays held, then server calls Close() externally.
 	c2, _ := testconn(t, address)
@@ -884,15 +884,15 @@ func TestReadBufferReleasedOnClientCloseAndExternalClose(t *testing.T) {
 	RequireNil(t, err)
 
 	time.Sleep(30 * time.Millisecond)
-	RequireTrue(t, (*sc2).hasreadbuf.Load())
+	RequireTrue(t, (*sc2).hasReadBuf())
 
 	RequireNil(t, (*sc2).Close())
 
 	deadline := time.Now().Add(time.Second)
-	for (*sc2).hasreadbuf.Load() && time.Now().Before(deadline) {
+	for (*sc2).hasReadBuf() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	RequireFalse(t, (*sc2).hasreadbuf.Load())
+	RequireFalse(t, (*sc2).hasReadBuf())
 }
 
 func TestOversizedMessageBufferCapacityNotRetained(t *testing.T) {

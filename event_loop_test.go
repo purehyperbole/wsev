@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func testGoroutineID() uint64 {
@@ -445,4 +446,10 @@ func TestDelayedFlushDeadlineBatchesWrites(t *testing.T) {
 	RequireNil(t, err)
 	RequireEqual(t, want, got)
 	RequireTrue(t, time.Since(start) >= 30*time.Millisecond)
+}
+
+func TestConnStructSize(t *testing.T) {
+	sz := unsafe.Sizeof(Conn{})
+	t.Logf("sizeof(Conn) = %d bytes", sz)
+	RequireTrue(t, sz <= 160)
 }

@@ -289,9 +289,9 @@ func (l *listener) handleEvents(eventCount int, pollWait time.Duration) {
 			hasIn := ev&unix.EPOLLIN != 0
 			hasOut := ev&unix.EPOLLOUT != 0
 
-			if hasOut && cn.epollOut {
+			if hasOut && cn.loopFlags&loopEpollOut != 0 {
 				l.flushConn(cn, now, true)
-				if cn.closedOnLoop {
+				if cn.loopFlags&loopClosed != 0 {
 					continue
 				}
 			}
@@ -393,7 +393,7 @@ func (l *listener) drainPending(now int64) {
 func (l *listener) processPending(now int64) {
 	for i, c := range l.pendingDrain {
 		l.pendingDrain[i] = nil
-		if c != nil && !c.closedOnLoop {
+		if c != nil && c.loopFlags&loopClosed == 0 {
 			l.flushConn(c, now, false)
 		}
 	}
@@ -410,8 +410,8 @@ func (l *listener) flushDelayed(now int64) {
 		l.delayedHead++
 
 		c := item.conn
-		if c != nil && !c.closedOnLoop && c.inDelayed && c.flushAt == item.flushAt {
-			c.inDelayed = false
+		if c != nil && c.loopFlags&(loopClosed|loopInDelayed) == loopInDelayed && c.flushAt == item.flushAt {
+			c.loopFlags &^= loopInDelayed
 			l.flushConn(c, now, true)
 		}
 	}
@@ -428,54 +428,53 @@ func (l *listener) flushDelayed(now int64) {
 }
 
 func (l *listener) flushConn(c *Conn, now int64, force bool) {
-	if c.closedOnLoop {
+	if c.loopFlags&loopClosed != 0 {
 		return
 	}
 
 	useDelay := !force && l.flushDeadline >= time.Millisecond
 
 	c.outMu.Lock()
-	if c.hardClose {
+	if c.outFlags&outHardClose != 0 {
 		derr := c.closeErr
 		c.discardOutLocked()
-		c.queued = false
-		c.deferred = false
+		c.outFlags &^= outQueued | outDeferred
 		c.outMu.Unlock()
-		l.disconnect(c.fd, c, derr)
+		l.disconnect(int(c.fd), c, derr)
 		return
 	}
 
 	if c.flushing == nil {
 		hasOut := c.out != nil && c.out.len() > 0
 
-		if useDelay && hasOut && !c.flushImmediate && !c.disconnectAfterFlush && c.out.len() < l.writebufsize {
-			if !c.inDelayed {
-				c.inDelayed = true
+		if useDelay && hasOut && c.outFlags&(outFlushImmediate|outDisconnectAfterFlush) == 0 && c.out.len() < l.writebufsize {
+			if c.loopFlags&loopInDelayed == 0 {
+				c.loopFlags |= loopInDelayed
 				c.flushAt = now + l.flushDeadline.Nanoseconds()
 				l.delayed = append(l.delayed, delayedFlush{conn: c, flushAt: c.flushAt})
 			}
-			c.deferred = true
-			c.queued = false
+			c.outFlags = (c.outFlags | outDeferred) &^ outQueued
 			c.outMu.Unlock()
 			return
 		}
 
-		c.inDelayed = false
-		c.deferred = false
+		c.loopFlags &^= loopInDelayed
+		c.outFlags &^= outDeferred | outFlushImmediate
 
 		if hasOut {
 			c.flushing = c.out
 			c.out = nil
-			c.outFull.Store(false)
+			if c.state.Load()&stateOutFull != 0 {
+				c.state.And(^stateOutFull)
+			}
 		}
-		c.flushImmediate = false
-		if c.disconnectAfterFlush {
-			c.disconnectOnDrain = true
+		if c.outFlags&outDisconnectAfterFlush != 0 {
+			c.loopFlags |= loopDisconnectOnDrain
 			c.disconnectOnDrainErr = c.closeErr
-			c.disconnectAfterFlush = false
+			c.outFlags &^= outDisconnectAfterFlush
 		}
 		if c.flushing == nil {
-			c.queued = false
+			c.outFlags &^= outQueued
 		}
 	}
 	c.outMu.Unlock()
@@ -488,10 +487,10 @@ func (l *listener) flushConn(c *Conn, now int64, force bool) {
 			break
 		}
 
-		n, err := unix.Write(c.fd, data)
+		n, err := unix.Write(int(c.fd), data)
 		if n > 0 {
 			c.flushing.advance(n)
-			if c.epollOut {
+			if c.loopFlags&loopEpollOut != 0 {
 				c.writeBlockedAt = now
 			}
 		}
@@ -501,12 +500,12 @@ func (l *listener) flushConn(c *Conn, now int64, force bool) {
 				continue
 			}
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-				// Leave c.queued = true while write-blocked so further writes batch in c.out
+				// Leave outQueued set while write-blocked so further writes batch in c.out
 				// without waking the event loop until EPOLLOUT fires.
 				l.armEpollOut(c, now)
 				return
 			}
-			l.disconnect(c.fd, c, err)
+			l.disconnect(int(c.fd), c, err)
 			return
 		}
 
@@ -515,87 +514,86 @@ func (l *listener) flushConn(c *Conn, now int64, force bool) {
 			c.flushing = nil
 
 			c.outMu.Lock()
-			if c.hardClose {
+			if c.outFlags&outHardClose != 0 {
 				derr := c.closeErr
 				c.discardOutLocked()
-				c.queued = false
-				c.deferred = false
+				c.outFlags &^= outQueued | outDeferred
 				c.outMu.Unlock()
-				l.disconnect(c.fd, c, derr)
+				l.disconnect(int(c.fd), c, derr)
 				return
 			}
 			if c.out != nil && c.out.len() > 0 {
 				c.flushing = c.out
 				c.out = nil
-				c.outFull.Store(false)
-				c.flushImmediate = false
-				c.deferred = false
-				c.inDelayed = false
-				if c.disconnectAfterFlush {
-					c.disconnectOnDrain = true
+				if c.state.Load()&stateOutFull != 0 {
+					c.state.And(^stateOutFull)
+				}
+				c.outFlags &^= outFlushImmediate | outDeferred
+				c.loopFlags &^= loopInDelayed
+				if c.outFlags&outDisconnectAfterFlush != 0 {
+					c.loopFlags |= loopDisconnectOnDrain
 					c.disconnectOnDrainErr = c.closeErr
-					c.disconnectAfterFlush = false
+					c.outFlags &^= outDisconnectAfterFlush
 				}
 				c.outMu.Unlock()
 				continue
 			}
-			if c.disconnectAfterFlush {
-				c.disconnectOnDrain = true
+			if c.outFlags&outDisconnectAfterFlush != 0 {
+				c.loopFlags |= loopDisconnectOnDrain
 				c.disconnectOnDrainErr = c.closeErr
-				c.disconnectAfterFlush = false
+				c.outFlags &^= outDisconnectAfterFlush
 			}
-			c.queued = false
-			c.deferred = false
+			c.outFlags &^= outQueued | outDeferred
 			c.outMu.Unlock()
 			break
 		}
 	}
 
-	if c.epollOut {
+	if c.loopFlags&loopEpollOut != 0 {
 		l.disarmEpollOut(c)
 	}
 
-	if c.disconnectOnDrain {
-		_ = unix.Shutdown(c.fd, unix.SHUT_RDWR)
-		l.disconnect(c.fd, c, c.disconnectOnDrainErr)
+	if c.loopFlags&loopDisconnectOnDrain != 0 {
+		_ = unix.Shutdown(int(c.fd), unix.SHUT_RDWR)
+		l.disconnect(int(c.fd), c, c.disconnectOnDrainErr)
 	}
 }
 
 func (l *listener) armEpollOut(c *Conn, now int64) {
-	if c.epollOut || c.closedOnLoop {
+	if c.loopFlags&(loopEpollOut|loopClosed) != 0 {
 		return
 	}
 
-	err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{
+	err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, int(c.fd), &unix.EpollEvent{
 		Events: unix.EPOLLIN | unix.EPOLLOUT | unix.EPOLLHUP,
-		Fd:     int32(c.fd),
+		Fd:     c.fd,
 	})
 	if err != nil {
 		if !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
 			l.error(err, false)
 		}
-		l.disconnect(c.fd, c, err)
+		l.disconnect(int(c.fd), c, err)
 		return
 	}
 
-	c.epollOut = true
+	c.loopFlags |= loopEpollOut
 	c.writeBlockedAt = now
-	c.writeBlockedIdx = len(l.writeBlocked)
+	c.writeBlockedIdx = int32(len(l.writeBlocked))
 	l.writeBlocked = append(l.writeBlocked, c)
 }
 
 func (l *listener) disarmEpollOut(c *Conn) {
-	if !c.epollOut {
+	if c.loopFlags&loopEpollOut == 0 {
 		return
 	}
 
-	c.epollOut = false
+	c.loopFlags &^= loopEpollOut
 	l.removeWriteBlocked(c)
 
-	if !c.closedOnLoop && l.fd >= 0 {
-		err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, c.fd, &unix.EpollEvent{
+	if c.loopFlags&loopClosed == 0 && l.fd >= 0 {
+		err := unix.EpollCtl(l.fd, syscall.EPOLL_CTL_MOD, int(c.fd), &unix.EpollEvent{
 			Events: unix.EPOLLIN | unix.EPOLLHUP,
-			Fd:     int32(c.fd),
+			Fd:     c.fd,
 		})
 		if err != nil && !errors.Is(err, syscall.EBADF) && !errors.Is(err, syscall.ENOENT) {
 			l.error(err, false)
@@ -604,7 +602,7 @@ func (l *listener) disarmEpollOut(c *Conn) {
 }
 
 func (l *listener) removeWriteBlocked(c *Conn) {
-	idx := c.writeBlockedIdx
+	idx := int(c.writeBlockedIdx)
 	if idx < 0 {
 		return
 	}
@@ -612,7 +610,7 @@ func (l *listener) removeWriteBlocked(c *Conn) {
 	if idx != last {
 		moved := l.writeBlocked[last]
 		l.writeBlocked[idx] = moved
-		moved.writeBlockedIdx = idx
+		moved.writeBlockedIdx = int32(idx)
 	}
 	l.writeBlocked[last] = nil
 	l.writeBlocked = l.writeBlocked[:last]
@@ -628,7 +626,7 @@ func (l *listener) purgeWriteBlocked(now int64) {
 	for i := len(l.writeBlocked) - 1; i >= 0; i-- {
 		c := l.writeBlocked[i]
 		if now-c.writeBlockedAt >= wd {
-			l.disconnect(c.fd, c, os.ErrDeadlineExceeded)
+			l.disconnect(int(c.fd), c, os.ErrDeadlineExceeded)
 		}
 	}
 }
@@ -653,7 +651,7 @@ func (l *listener) handleReadable(fd int, cn *Conn, hup bool, now int64) {
 	const maxReads = 10
 	reads := 1
 
-	for !cn.closedOnLoop && !cn.disconnecting() {
+	for cn.loopFlags&loopClosed == 0 && !cn.disconnecting() {
 		if buf.b.buffered() == 0 {
 			if !hup || reads >= maxReads {
 				break
@@ -673,7 +671,7 @@ func (l *listener) handleReadable(fd int, cn *Conn, hup bool, now int64) {
 			continue
 		}
 
-		if !cn.upgraded {
+		if cn.loopFlags&loopUpgraded == 0 {
 			end := handshakeEnd(buf.b)
 			if end < 0 {
 				if reads >= maxReads {
@@ -692,7 +690,7 @@ func (l *listener) handleReadable(fd int, cn *Conn, hup bool, now int64) {
 				continue
 			}
 
-			cn.upgraded = true
+			cn.loopFlags |= loopUpgraded
 
 			err = acceptWs(cn, buf, end, l.readbuf, l.checkOrigin)
 			if err != nil {
@@ -734,25 +732,25 @@ func (l *listener) handleReadable(fd int, cn *Conn, hup bool, now int64) {
 			break
 		}
 
-		if cn.outFull.Load() && !cn.epollOut && !cn.closedOnLoop {
+		if cn.state.Load()&stateOutFull != 0 && cn.loopFlags&(loopEpollOut|loopClosed) == 0 {
 			l.flushConn(cn, now, false)
 		}
 	}
 
-	if cn.closedOnLoop {
+	if cn.loopFlags&loopClosed != 0 {
 		cn.releaseReadBuffer()
 	} else {
 		cn.tryReleaseReadBuffer()
 	}
 
-	if !cn.closedOnLoop && cn.heapindex > HeapRemoved && now-cn.lastActivity >= l.activityStep {
+	if cn.loopFlags&loopClosed == 0 && cn.heapindex > HeapRemoved && now-cn.lastActivity >= l.activityStep {
 		cn.lastActivity = now
 		l.timerheap.increase(cn, now)
 	}
 }
 
 func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
-	if conn.closedOnLoop {
+	if conn.loopFlags&loopClosed != 0 {
 		return ErrConnectionAlreadyClosed
 	}
 
@@ -832,7 +830,7 @@ func (l *listener) read(fd int32, conn *Conn, buf *rbuf) error {
 	case opClose:
 		buf.resetControl()
 		if conn.closing() {
-			_ = unix.Shutdown(conn.fd, unix.SHUT_RDWR)
+			_ = unix.Shutdown(int(conn.fd), unix.SHUT_RDWR)
 			l.disconnect(int(fd), conn, nil)
 			return nil
 		}
@@ -1049,17 +1047,7 @@ func (l *listener) register(fd int, remoteAddr net.Addr, now int64) {
 		return
 	}
 
-	bc := newConn(
-		fd,
-		l.id,
-		l,
-		l.localAddr,
-		remoteAddr,
-		l.readbufpool,
-		l.writebufpool,
-		l.writebufsize,
-		l.maxPending,
-	)
+	bc := newConn(fd, l, remoteAddr)
 	bc.lastActivity = now
 
 	l.timerheap.push(now, bc)
@@ -1100,7 +1088,7 @@ func (l *listener) purgeIdle(now int64) {
 
 		err := conn.closeWith(CloseStatusGoingAway, ErrConnectionTimeout.Reason, true, ErrConnectionTimeout)
 		if err == ErrConnectionAlreadyClosed {
-			l.disconnect(conn.fd, conn, ErrConnectionTimeout)
+			l.disconnect(int(conn.fd), conn, ErrConnectionTimeout)
 		} else {
 			l.flushConn(conn, now, true)
 		}
@@ -1134,8 +1122,8 @@ func (l *listener) disconnect(fd int, conn *Conn, derr error) bool {
 		}
 	}
 
-	if conn.epollOut {
-		conn.epollOut = false
+	if conn.loopFlags&loopEpollOut != 0 {
+		conn.loopFlags &^= loopEpollOut
 		l.removeWriteBlocked(conn)
 	}
 
@@ -1143,7 +1131,7 @@ func (l *listener) disconnect(fd int, conn *Conn, derr error) bool {
 		l.timerheap.delete(conn)
 	}
 
-	conn.inDelayed = false
+	conn.loopFlags &^= loopInDelayed
 	conn.markClosedOnLoop()
 	conn.releaseReadBuffer()
 
@@ -1186,7 +1174,7 @@ func (l *listener) cleanup() {
 		if c != nil {
 			c.outMu.Lock()
 			c.discardOutLocked()
-			c.queued = false
+			c.outFlags &^= outQueued
 			c.outMu.Unlock()
 		}
 	}
