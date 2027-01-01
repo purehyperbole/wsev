@@ -83,6 +83,11 @@ var (
 	}
 )
 
+type disconnection struct {
+	conn *Conn
+	err  error
+}
+
 type listener struct {
 	id            int
 	handler       *Handler
@@ -95,6 +100,7 @@ type listener struct {
 	timermu       sync.Mutex
 	retiredMu     sync.Mutex
 	retired       []*Conn
+	disconnects   []disconnection
 	conns         *smap[int, *Conn]
 	socket        net.Listener
 	readDeadline  time.Duration
@@ -649,7 +655,7 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 		l.flushDeadline,
 		l.writeDeadline,
 		func(bc *Conn, err error) {
-			l.teardown(fd, bc, err)
+			l.closeRemote(fd, bc, err)
 		},
 	)
 
@@ -737,22 +743,48 @@ func (l *listener) pongWs(conn *Conn, payload []byte) error {
 
 func (l *listener) drainRetired() {
 	l.retiredMu.Lock()
-	if len(l.retired) == 0 {
+	if len(l.retired) == 0 && len(l.disconnects) == 0 {
 		l.retiredMu.Unlock()
 		return
 	}
 	conns := l.retired
+	disconnects := l.disconnects
 	l.retired = nil
+	l.disconnects = nil
 	l.retiredMu.Unlock()
 
 	for _, c := range conns {
 		c.releaseReadBuffer()
 	}
+
+	if l.handler.OnDisconnect != nil {
+		for _, d := range disconnects {
+			l.handler.OnDisconnect(d.conn, d.err)
+		}
+	}
 }
 
 func (l *listener) disconnect(fd int, conn *Conn, derr error) {
-	l.teardown(fd, conn, derr)
+	if l.teardown(fd, conn, derr) && l.handler.OnDisconnect != nil {
+		l.handler.OnDisconnect(conn, derr)
+	}
 	conn.releaseReadBuffer()
+}
+
+func (l *listener) closeRemote(fd int, conn *Conn, derr error) {
+	if !l.teardown(fd, conn, derr) || l.handler.OnDisconnect == nil {
+		return
+	}
+
+	l.retiredMu.Lock()
+	l.disconnects = append(l.disconnects, disconnection{conn: conn, err: derr})
+	l.retiredMu.Unlock()
+
+	if wakefd := int(l.wakefd.Load()); wakefd >= 0 {
+		var one [8]byte
+		one[0] = 1
+		_, _ = unix.Write(wakefd, one[:])
+	}
 }
 
 func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
@@ -788,10 +820,6 @@ func (l *listener) teardown(fd int, conn *Conn, derr error) bool {
 		l.retiredMu.Unlock()
 	}
 
-	if l.handler.OnDisconnect != nil {
-		l.handler.OnDisconnect(conn, derr)
-	}
-
 	return true
 }
 
@@ -814,7 +842,7 @@ func (l *listener) shutdown() error {
 
 	if l.conns != nil {
 		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
-			l.teardown(fd, conn, net.ErrClosed)
+			l.closeRemote(fd, conn, net.ErrClosed)
 			return true
 		})
 	}
@@ -823,7 +851,7 @@ func (l *listener) shutdown() error {
 
 	if l.conns != nil {
 		l.conns.rangeEntries(func(fd int, conn *Conn) bool {
-			l.teardown(fd, conn, net.ErrClosed)
+			l.closeRemote(fd, conn, net.ErrClosed)
 			return true
 		})
 	}
