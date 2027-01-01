@@ -84,6 +84,7 @@ var (
 )
 
 type listener struct {
+	id            int
 	handler       *Handler
 	codec         *codec
 	readbuf       *bufio.Reader
@@ -651,6 +652,8 @@ func (l *listener) register(fd int, raw syscall.RawConn, conn net.Conn) {
 			l.teardown(fd, bc, err)
 		},
 	)
+
+	bc.listenerID = l.id
 
 	now := l.monoNow()
 	bc.lastActivity = now

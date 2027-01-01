@@ -295,6 +295,7 @@ func (s *Server) Serve(port int) error {
 			s.maxMessageSize,
 		)
 
+		l.id = i
 		s.listeners[i] = l
 
 		l.wg.Add(1)

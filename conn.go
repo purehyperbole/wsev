@@ -97,6 +97,7 @@ type Conn struct {
 	isupgraded     int32              // marks the connection been upgraded
 	xforwardedfor  string             // x-forwarded-for from request headers
 	scheduled      bool               // marks for flush scheduling
+	listenerID     int
 }
 
 func newBufConn(conn net.Conn, fd int, raw syscall.RawConn, readbufpool, writebufpool *sync.Pool, flush, writeDeadline time.Duration, shutdownCallback func(*Conn, error)) *Conn {
@@ -120,6 +121,10 @@ func newBufConn(conn net.Conn, fd int, raw syscall.RawConn, readbufpool, writebu
 	}
 
 	return c
+}
+
+func (c *Conn) ListenerID() int {
+	return c.listenerID
 }
 
 // Write writes binary data to the connection via a buffer
